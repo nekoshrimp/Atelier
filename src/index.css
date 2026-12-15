@@ -1,0 +1,151 @@
+@import "tailwindcss";
+
+/* ── Dual Studio Theme ──
+ * 浅色（保留）：棉纸画室（Warm Cotton Paper）
+ * 深色（黑曜石）：纯正无色偏黑曜石暗房（Obsidian Pure Darkroom）
+ */
+:root {
+  --bg: #f4f1ea;
+  --surface: #faf8f4;
+  --surface-card: #ffffff;
+  --surface-note: #f5f2eb;
+  --surface-2: #ede8df;
+  --surface-hover: #e4ddd2;
+  --elevated: #ffffff;
+  --border: rgba(38, 30, 22, 0.07);
+  --border-strong: rgba(38, 30, 22, 0.14);
+  --fg: #201d1a;
+  --fg-muted: #696157;
+  --fg-subtle: #9a9186;
+  --primary: #221f1b;
+  --primary-fg: #faf7f2;
+  --accent: #b8643b;
+  --accent-soft: rgba(184, 100, 59, 0.11);
+  --amber-soft: rgba(196, 127, 42, 0.13);
+  --amber-fg: #945914;
+  --danger: #c94a44;
+  --danger-soft: rgba(201, 74, 68, 0.11);
+  --success: #3d7d57;
+  --success-soft: rgba(61, 125, 87, 0.11);
+  --shadow-card: 0 2px 18px -4px rgba(36, 28, 18, 0.05), 0 1px 3px rgba(36, 28, 18, 0.03);
+  --shadow-pop: 0 24px 60px -14px rgba(28, 22, 16, 0.20), 0 0 0 1px rgba(38, 30, 22, 0.08);
+  --shadow-drawer: 0 -18px 44px -12px rgba(28, 22, 16, 0.16), 0 -1px 0 rgba(38, 30, 22, 0.06);
+  --ps-canvas: #e5e5e8;
+  --ps-img-bg: #d9d9dd;
+  --ps-edge: rgba(24, 24, 27, 0.16);
+}
+
+html.dark {
+  --bg: #09090b;
+  --surface: #0e0e11;
+  --surface-card: #131316;
+  --surface-note: #19191d;
+  --surface-2: #1f1f24;
+  --surface-hover: #28282e;
+  --elevated: #17171b;
+  --border: rgba(255, 255, 255, 0.065);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --fg: #f4f4f5;
+  --fg-muted: #a1a1aa;
+  --fg-subtle: #696973;
+  --primary: #f4f4f5;
+  --primary-fg: #09090b;
+  --accent: #e4e4e7;
+  --accent-soft: rgba(255, 255, 255, 0.09);
+  --amber-soft: rgba(245, 158, 11, 0.14);
+  --amber-fg: #fbbf24;
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.13);
+  --success: #4ade80;
+  --success-soft: rgba(74, 222, 128, 0.13);
+  --shadow-card: 0 8px 32px -10px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --shadow-pop: 0 28px 70px -12px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --shadow-drawer: 0 -24px 56px -12px rgba(0, 0, 0, 0.82), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --ps-canvas: #26262a;
+  --ps-img-bg: #303036;
+  --ps-edge: rgba(255, 255, 255, 0.18);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+::selection {
+  background: rgba(184, 100, 59, 0.26);
+  color: #201d1a;
+}
+
+html.dark ::selection {
+  background: rgba(96, 165, 250, 0.48);
+  color: #ffffff;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  letter-spacing: -0.006em;
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--fg-subtle);
+}
+
+@keyframes jumpFlash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(244, 244, 245, 0.65);
+  }
+  45% {
+    box-shadow: 0 0 0 5px rgba(244, 244, 245, 0.2);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(244, 244, 245, 0);
+  }
+}
+
+.jump-flash {
+  animation: jumpFlash 1.3s ease-out;
+}
+
+@keyframes atelierSessionExit {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0) scale(0.96);
+  }
+}
+
+.session-exit-ghost {
+  animation: atelierSessionExit 200ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,2329 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import {
+  AlertCircle,
+  Check,
+  ChevronUp,
+  Code2,
+  GripVertical,
+  ImagePlus,
+  Maximize2,
+  Pencil,
+  RotateCcw,
+  Sliders,
+  SlidersHorizontal,
+  Star,
+  Trash2,
+  Upload,
+} from 'lucide-react'
+import { useStudioStore } from '@/store/useStudioStore'
+import { useI18n } from '@/lib/useI18n'
+import { AssetImg } from './AssetImg'
+import { ModelAliasInput } from './ModelAliasInput'
+import { SlidingPills } from './SlidingPills'
+import {
+  extractImageFilesFromTransfer,
+  hasCompareDrag,
+  readDragCompare,
+  type DragAssetPayload,
+} from '@/lib/dnd'
+import {
+  emitPointerAssetDrop,
+  findExternalDropTargetAt,
+  sameExternalDropTarget,
+  setPointerAssetHover,
+  type ExternalDropTarget,
+} from '@/lib/pointerAssetDrag'
+import { resolveModelDisplayName } from '@/lib/modelNames'
+import { buildModelRankMap } from '@/storage/providers'
+import {
+  getModelParamSchema,
+  sanitizeModelParamsPatch,
+  summarizeModelParams,
+  type ModelControlSpec,
+} from '@/protocols'
+import {
+  modelTargetKey,
+  type AssetMeta,
+  type GenerationParams,
+  type ModelTarget,
+} from '@/types/studio'
+
+interface BottomDockProps {
+  onOpenProviders: () => void
+  onPickMaterial: (assetId: string) => void
+  onRevertLastMaterialPick?: (assetId: string) => void
+  onPreviewAsset: (assetId: string, list: string[]) => void
+}
+
+interface ModelChoiceItem {
+  providerId: string
+  providerName: string
+  model: string
+  displayName: string
+  key: string
+}
+
+export function BottomDock({
+  onOpenProviders,
+  onPickMaterial,
+  onRevertLastMaterialPick,
+  onPreviewAsset,
+}: BottomDockProps) {
+  const activeSessionId = useStudioStore((s) => s.activeSessionId)
+  const assets = useStudioStore((s) => s.assets)
+  const providers = useStudioStore((s) => s.providers)
+  const selectedTargets = useStudioStore((s) => s.selectedTargets)
+  const modelOrder = useStudioStore((s) => s.modelOrder)
+  const modelAliases = useStudioStore((s) => s.modelAliases)
+  const modelParamsByTarget = useStudioStore((s) => s.modelParamsByTarget)
+  const jumpSignal = useStudioStore((s) => s.jumpSignal)
+
+  const toggleModelTarget = useStudioStore((s) => s.toggleModelTarget)
+  const clearSelectedTargets = useStudioStore((s) => s.clearSelectedTargets)
+  const setModelOrder = useStudioStore((s) => s.setModelOrder)
+  const getEffectiveModelParams = useStudioStore((s) => s.getEffectiveModelParams)
+  const patchModelParams = useStudioStore((s) => s.patchModelParams)
+  const resetModelParams = useStudioStore((s) => s.resetModelParams)
+  const uploadMaterialFiles = useStudioStore((s) => s.uploadMaterialFiles)
+  const resolveAssetForSession = useStudioStore((s) => s.resolveAssetForSession)
+  const showToast = useStudioStore((s) => s.showToast)
+  const toggleFavorite = useStudioStore((s) => s.toggleFavorite)
+  const reorderSessionAssets = useStudioStore((s) => s.reorderSessionAssets)
+  const deleteAssetWithUndo = useStudioStore((s) => s.deleteAssetWithUndo)
+  const { locale, t } = useI18n()
+
+  // 默认显示参考图，顺序：参考图 → 成品 → 收藏 → 全部
+  const [materialFilter, setMaterialFilter] = useState<'uploaded' | 'generated' | 'fav' | 'all'>(
+    'uploaded',
+  )
+  const [editingTargetKey, setEditingTargetKey] = useState<string | null>(null)
+  // 记住最近一次打开的模型 key，使抽屉向下推回关闭的过程中内容保持稳定不闪烁
+  const [retainedTargetKey, setRetainedTargetKey] = useState<string | null>(null)
+  // 多渠道时抽屉顶部的通道筛选（默认 '__all__' 混排全部通道，支持跨通道自由拖拽排序）
+  const [drawerChannelFilter, setDrawerChannelFilter] = useState<string>('__all__')
+  const [materialDragOver, setMaterialDragOver] = useState(false)
+  const [flashedAssetId, setFlashedAssetId] = useState<string | null>(null)
+
+  // 收起底栏与展开抽屉共享的按住拖拽实时自动排序状态
+  const [liveOrder, setLiveOrder] = useState<string[] | null>(null)
+  const [dragState, setDragState] = useState<{ key: string; mode: 'bar' | 'drawer' } | null>(null)
+
+  // 会话素材条双模指针拖拽：条内横向 FLIP 实时调序 + 拖出后悬浮转移到层/对比台
+  const [liveMaterialOrder, setLiveMaterialOrder] = useState<string[] | null>(null)
+  const [materialDragUi, setMaterialDragUi] = useState<{
+    assetId: string
+    mode: 'reorder' | 'transfer'
+    dropKind: ExternalDropTarget['kind'] | null
+  } | null>(null)
+
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const materialStripRef = useRef<HTMLDivElement>(null)
+  const materialThumbRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const prevMaterialLeftsRef = useRef<Map<string, number>>(new Map())
+  const materialJustDraggedRef = useRef(false)
+  const floatingGhostRef = useRef<HTMLDivElement>(null)
+  const abortMaterialDragRef = useRef<(() => void) | null>(null)
+
+  const drawerPanelRef = useRef<HTMLDivElement>(null)
+  const drawerModelListRef = useRef<HTMLDivElement>(null)
+  const drawerModelChipRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const bottomBarRef = useRef<HTMLDivElement>(null)
+  const capsuleStripRef = useRef<HTMLDivElement>(null)
+  const capsuleRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+
+  const prevBarLeftsRef = useRef<Map<string, number>>(new Map())
+  const prevDrawerPosRef = useRef<Map<string, { x: number; y: number }>>(new Map())
+  const justDraggedRef = useRef(false)
+  const wasDrawerOpenRef = useRef(false)
+  const recentMaterialClickRef = useRef<{ assetId: string; at: number } | null>(null)
+  const lastMaterialPreviewRef = useRef<{ assetId: string; at: number } | null>(null)
+
+  const materialDragRef = useRef<{
+    assetId: string
+    sessionId: string
+    payload: DragAssetPayload
+    startX: number
+    startY: number
+    currentX: number
+    currentY: number
+    grabOffsetX: number
+    grabOffsetY: number
+    active: boolean
+    mode: 'reorder' | 'transfer'
+    canReorder: boolean
+    initialOrder: string[]
+    order: string[]
+    rafId: number | null
+    hoverTarget: ExternalDropTarget | null
+  } | null>(null)
+
+  useEffect(
+    () => () => {
+      recentMaterialClickRef.current = null
+      abortMaterialDragRef.current?.()
+    },
+    [],
+  )
+
+  const dragSessionRef = useRef<{
+    key: string
+    mode: 'bar' | 'drawer'
+    startX: number
+    startY: number
+    currentX: number
+    currentY: number
+    grabOffsetX: number
+    grabOffsetY: number
+    active: boolean
+    order: string[]
+    visibleKeySet: Set<string>
+    rafId: number | null
+  } | null>(null)
+
+  useEffect(() => {
+    if (editingTargetKey) {
+      setRetainedTargetKey(editingTargetKey)
+    }
+  }, [editingTargetKey])
+
+  const drawerOpen = editingTargetKey !== null
+  // 只要抽屉已处于展开态（含刚刚点完选项立刻点外部推回的收起过程），内部白色滑块都保持完整滑行动画不打断
+  const allowInnerPillSlide = wasDrawerOpenRef.current
+
+  useEffect(() => {
+    wasDrawerOpenRef.current = drawerOpen
+  }, [drawerOpen])
+
+  const hasMultiProviders = providers.length > 1
+
+  useEffect(() => {
+    if (
+      drawerChannelFilter !== '__all__' &&
+      !providers.some((p) => p.id === drawerChannelFilter)
+    ) {
+      setDrawerChannelFilter('__all__')
+    }
+  }, [providers, drawerChannelFilter])
+
+  // 若用户在底栏点开了某个不在当前筛选通道内的模型，自动切回「全部通道」避免看不到它
+  useEffect(() => {
+    if (!editingTargetKey || drawerChannelFilter === '__all__') return
+    if (!editingTargetKey.startsWith(`${drawerChannelFilter}::`)) {
+      setDrawerChannelFilter('__all__')
+    }
+  }, [editingTargetKey, drawerChannelFilter])
+
+  /**
+   * 严格按当前工作区（sessionId）一对一隔离，零跨会话串图。
+   */
+  const { sessionMaterials, tabCounts } = useMemo(() => {
+    const scoped = assets.filter(
+      (a) => a.sessionId === activeSessionId && a.source !== 'markup' && !a.hiddenFromLibrary,
+    )
+    const uploaded = scoped.filter(
+      (a) => a.source === 'reference-uploaded' || a.source === 'imported',
+    )
+    const generated = scoped.filter((a) => a.source === 'generated')
+    const fav = scoped.filter((a) => a.favorite)
+    const current =
+      materialFilter === 'uploaded'
+        ? uploaded
+        : materialFilter === 'generated'
+          ? generated
+          : materialFilter === 'fav'
+            ? fav
+            : scoped
+    return {
+      sessionMaterials: current,
+      tabCounts: {
+        uploaded: uploaded.length,
+        generated: generated.length,
+        fav: fav.length,
+        all: scoped.length,
+      },
+    }
+  }, [assets, activeSessionId, materialFilter])
+
+  const effectiveOrder = liveOrder ?? modelOrder
+
+  const modelRankMap = useMemo(
+    () => buildModelRankMap(effectiveOrder, providers),
+    [effectiveOrder, providers],
+  )
+
+  const allModelChoices = useMemo(() => {
+    const list: ModelChoiceItem[] = []
+    for (const p of providers) {
+      for (const m of p.models) {
+        list.push({
+          providerId: p.id,
+          providerName: p.name,
+          model: m,
+          displayName: resolveModelDisplayName(modelAliases, m, p.id),
+          key: modelTargetKey({ providerId: p.id, model: m }),
+        })
+      }
+    }
+    if (list.length <= 1) return list
+    return list
+      .slice()
+      .sort((a, b) => (modelRankMap.get(a.key) ?? 99999) - (modelRankMap.get(b.key) ?? 99999))
+  }, [providers, modelRankMap, modelAliases])
+
+  const visibleDrawerChoices = useMemo(() => {
+    if (!hasMultiProviders || drawerChannelFilter === '__all__') return allModelChoices
+    return allModelChoices.filter((c) => c.providerId === drawerChannelFilter)
+  }, [allModelChoices, hasMultiProviders, drawerChannelFilter])
+
+  const activeInspectKey = editingTargetKey ?? retainedTargetKey
+
+  const inspectedChoice = useMemo(() => {
+    if (allModelChoices.length === 0) return null
+    if (activeInspectKey) {
+      const matched = allModelChoices.find((c) => c.key === activeInspectKey)
+      if (matched) return matched
+    }
+    return (
+      (selectedTargets[0]
+        ? allModelChoices.find((c) => c.key === modelTargetKey(selectedTargets[0]))
+        : null) ||
+      allModelChoices[0] ||
+      null
+    )
+  }, [activeInspectKey, allModelChoices, selectedTargets])
+
+  const inspectedKey = inspectedChoice?.key || ''
+  const inspectedKeyRef = useRef<string>(inspectedKey)
+  inspectedKeyRef.current = inspectedKey
+  const prevInspectedKeyRef = useRef<string>(inspectedKey)
+  const hasDrawerChipMeasuredRef = useRef(false)
+  const lastDrawerModelListSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 })
+  const [drawerChipRect, setDrawerChipRect] = useState<{
+    x: number
+    y: number
+    w: number
+    h: number
+    visible: boolean
+    animate: boolean
+  }>({ x: 0, y: 0, w: 0, h: 0, visible: false, animate: false })
+
+  const syncDrawerChipRect = useCallback((requestAnimate: boolean) => {
+    const chip = drawerModelChipRefs.current.get(inspectedKeyRef.current)
+    if (!chip || chip.offsetWidth === 0) {
+      setDrawerChipRect((prev) =>
+        prev.visible ? { ...prev, visible: false, animate: false } : prev,
+      )
+      return
+    }
+    const x = chip.offsetLeft
+    const y = chip.offsetTop
+    const w = chip.offsetWidth
+    const h = chip.offsetHeight
+    const canAnimate = requestAnimate && hasDrawerChipMeasuredRef.current
+    hasDrawerChipMeasuredRef.current = true
+
+    setDrawerChipRect((prev) => {
+      if (prev.visible && prev.x === x && prev.y === y && prev.w === w && prev.h === h) {
+        return prev
+      }
+      return { x, y, w, h, visible: true, animate: canAnimate }
+    })
+  }, [])
+
+  useLayoutEffect(() => {
+    const keyChanged = prevInspectedKeyRef.current !== inspectedKey
+    prevInspectedKeyRef.current = inspectedKey
+    const isDraggingInspectedInDrawer =
+      dragState?.mode === 'drawer' && dragState.key === inspectedKey
+    if (!isDraggingInspectedInDrawer) {
+      syncDrawerChipRect((keyChanged || dragState !== null) && allowInnerPillSlide)
+    }
+  }, [
+    inspectedKey,
+    visibleDrawerChoices,
+    allowInnerPillSlide,
+    dragState,
+    syncDrawerChipRect,
+  ])
+
+  useLayoutEffect(() => {
+    const el = drawerModelListRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    lastDrawerModelListSizeRef.current = { w: el.clientWidth, h: el.clientHeight }
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth
+      const h = el.clientHeight
+      if (
+        w === lastDrawerModelListSizeRef.current.w &&
+        h === lastDrawerModelListSizeRef.current.h
+      ) {
+        return
+      }
+      lastDrawerModelListSizeRef.current = { w, h }
+      syncDrawerChipRect(false)
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [syncDrawerChipRect])
+
+  const inspectedTarget: ModelTarget | null = useMemo(
+    () =>
+      inspectedChoice
+        ? { providerId: inspectedChoice.providerId, model: inspectedChoice.model }
+        : null,
+    [inspectedChoice],
+  )
+
+  const inspectedProvider = useMemo(
+    () =>
+      inspectedTarget
+        ? providers.find((p) => p.id === inspectedTarget.providerId) || null
+        : null,
+    [providers, inspectedTarget],
+  )
+
+  const inspectedSchema = useMemo(
+    () =>
+      inspectedTarget
+        ? getModelParamSchema(inspectedProvider, inspectedTarget.model)
+        : null,
+    [inspectedProvider, inspectedTarget, locale],
+  )
+
+  const inspectedParams = useMemo(() => {
+    if (!inspectedTarget) return null
+    void modelParamsByTarget
+    return getEffectiveModelParams(inspectedTarget)
+  }, [inspectedTarget, modelParamsByTarget, getEffectiveModelParams])
+
+  const [adaptedJsonOpenKey, setAdaptedJsonOpenKey] = useState<string | null>(null)
+  const currentInspectedKey = inspectedChoice?.key ?? null
+  const adaptedJsonOpen = Boolean(currentInspectedKey && adaptedJsonOpenKey === currentInspectedKey)
+
+  const rawJsonError = useMemo(() => {
+    if (!inspectedSchema || !inspectedParams?.extraOptions?.trim()) {
+      return ''
+    }
+    try {
+      const parsed = JSON.parse(inspectedParams.extraOptions)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return t(
+          '必须是 JSON 对象格式，例如 {"size": "1024x1024"}',
+          'Must be a JSON object, e.g. {"size": "1024x1024"}',
+        )
+      }
+      return ''
+    } catch {
+      return t('JSON 语法不合法，请检查括号与双引号', 'Invalid JSON syntax. Check brackets and quotes.')
+    }
+  }, [inspectedSchema, inspectedParams?.extraOptions, t])
+
+  useEffect(() => {
+    if (!editingTargetKey) return
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (
+        !drawerPanelRef.current?.contains(target) &&
+        !bottomBarRef.current?.contains(target)
+      ) {
+        setEditingTargetKey(null)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setEditingTargetKey(null)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [editingTargetKey])
+
+  useEffect(() => {
+    if (!jumpSignal?.assetId || jumpSignal.layerId) return
+    const el = document.querySelector(`[data-material-id="${jumpSignal.assetId}"]`)
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
+      setFlashedAssetId(jumpSignal.assetId)
+      const timer = setTimeout(() => setFlashedAssetId(null), 1300)
+      return () => clearTimeout(timer)
+    }
+  }, [jumpSignal])
+
+  /**
+   * 换位前同时快照底栏胶囊 (1D) 与展开抽屉模型块 (2D) 的实时视觉坐标，
+   * 使无论在收起态还是展开态拖拽，上下两处列表都能同步做无闪烁 FLIP 滑行。
+   */
+  const snapshotVisualPositionsBeforeSwap = useCallback((excludeKey: string) => {
+    const strip = capsuleStripRef.current
+    if (strip) {
+      const sr = strip.getBoundingClientRect()
+      const barMap = new Map<string, number>()
+      for (const [k, node] of capsuleRefs.current.entries()) {
+        if (k === excludeKey) continue
+        const r = node.getBoundingClientRect()
+        barMap.set(k, r.left - sr.left + strip.scrollLeft)
+      }
+      prevBarLeftsRef.current = barMap
+    }
+
+    const listEl = drawerModelListRef.current
+    if (listEl) {
+      const lr = listEl.getBoundingClientRect()
+      const drawerMap = new Map<string, { x: number; y: number }>()
+      for (const [k, node] of drawerModelChipRefs.current.entries()) {
+        if (k === excludeKey) continue
+        const r = node.getBoundingClientRect()
+        drawerMap.set(k, { x: r.left - lr.left, y: r.top - lr.top })
+      }
+      prevDrawerPosRef.current = drawerMap
+    }
+  }, [])
+
+  /**
+   * 收起底栏 (1D 横向滚条) 与展开抽屉 (2D 多行自动换行网格) 统一实时跟手与换位引擎。
+   */
+  const syncDraggedModelAndMaybeSwap = useCallback(() => {
+    const sess = dragSessionRef.current
+    if (!sess || !sess.active) return
+
+    if (sess.mode === 'bar') {
+      const strip = capsuleStripRef.current
+      const dragEl = capsuleRefs.current.get(sess.key)
+      if (!strip || !dragEl) return
+
+      const stripRect = strip.getBoundingClientRect()
+      const desiredViewportLeft = sess.currentX - sess.grabOffsetX
+      const desiredStripX = desiredViewportLeft - stripRect.left + strip.scrollLeft
+      const dragWidth = dragEl.offsetWidth
+      const draggedLeft = desiredStripX
+      const draggedRight = desiredStripX + dragWidth
+
+      const order = sess.order
+      const idx = order.indexOf(sess.key)
+      if (idx !== -1) {
+        let swapWith = -1
+        if (idx < order.length - 1) {
+          const nextEl = capsuleRefs.current.get(order[idx + 1])
+          if (nextEl && draggedRight > nextEl.offsetLeft + nextEl.offsetWidth * 0.5) {
+            swapWith = idx + 1
+          }
+        }
+        if (swapWith === -1 && idx > 0) {
+          const prevEl = capsuleRefs.current.get(order[idx - 1])
+          if (prevEl && draggedLeft < prevEl.offsetLeft + prevEl.offsetWidth * 0.5) {
+            swapWith = idx - 1
+          }
+        }
+
+        if (swapWith !== -1) {
+          snapshotVisualPositionsBeforeSwap(sess.key)
+          const nextOrder = order.slice()
+          const [moved] = nextOrder.splice(idx, 1)
+          nextOrder.splice(swapWith, 0, moved)
+          sess.order = nextOrder
+          setLiveOrder(nextOrder)
+          return
+        }
+      }
+
+      const slotViewportLeft = stripRect.left - strip.scrollLeft + dragEl.offsetLeft
+      const dx = desiredViewportLeft - slotViewportLeft
+      dragEl.style.transition = 'none'
+      dragEl.style.transform = `translate3d(${dx}px, 0, 0) scale(1.025)`
+      return
+    }
+
+    // mode === 'drawer'：支持多行 flex-wrap 跨行/同行 2D 实时重排
+    const listEl = drawerModelListRef.current
+    const dragEl = drawerModelChipRefs.current.get(sess.key)
+    if (!listEl || !dragEl) return
+
+    const listRect = listEl.getBoundingClientRect()
+    const desiredViewportLeft = sess.currentX - sess.grabOffsetX
+    const desiredViewportTop = sess.currentY - sess.grabOffsetY
+    const dragLeft = desiredViewportLeft - listRect.left
+    const dragRight = dragLeft + dragEl.offsetWidth
+    const dragTop = desiredViewportTop - listRect.top
+    const dragCenterY = dragTop + dragEl.offsetHeight * 0.5
+    const px = sess.currentX - listRect.left
+
+    const visibleKeys = sess.order.filter((k) => sess.visibleKeySet.has(k))
+    const vIdx = visibleKeys.indexOf(sess.key)
+    if (vIdx !== -1) {
+      const dragSlotTop = dragEl.offsetTop
+      const dragSlotH = dragEl.offsetHeight
+      let targetKey: string | null = null
+
+      // 1) 同行左右相邻胶囊：不等宽迟滞中线判定（零抖动往返）
+      if (vIdx < visibleKeys.length - 1) {
+        const nextKey = visibleKeys[vIdx + 1]
+        const nextEl = drawerModelChipRefs.current.get(nextKey)
+        if (
+          nextEl &&
+          Math.abs(nextEl.offsetTop - dragSlotTop) < dragSlotH * 0.5 &&
+          Math.abs(dragCenterY - (nextEl.offsetTop + nextEl.offsetHeight * 0.5)) <
+            nextEl.offsetHeight * 0.9 &&
+          dragRight > nextEl.offsetLeft + nextEl.offsetWidth * 0.5
+        ) {
+          targetKey = nextKey
+        }
+      }
+      if (!targetKey && vIdx > 0) {
+        const prevKey = visibleKeys[vIdx - 1]
+        const prevEl = drawerModelChipRefs.current.get(prevKey)
+        if (
+          prevEl &&
+          Math.abs(prevEl.offsetTop - dragSlotTop) < dragSlotH * 0.5 &&
+          Math.abs(dragCenterY - (prevEl.offsetTop + prevEl.offsetHeight * 0.5)) <
+            prevEl.offsetHeight * 0.9 &&
+          dragLeft < prevEl.offsetLeft + prevEl.offsetWidth * 0.5
+        ) {
+          targetKey = prevKey
+        }
+      }
+
+      // 2) 跨行上下移动：当拖拽中心进入另一行某个模型块范围内时直接切入该位置
+      if (!targetKey) {
+        for (let i = 0; i < visibleKeys.length; i++) {
+          if (i === vIdx) continue
+          const candKey = visibleKeys[i]
+          const candEl = drawerModelChipRefs.current.get(candKey)
+          if (!candEl) continue
+          const oTop = candEl.offsetTop
+          const oH = candEl.offsetHeight
+          if (Math.abs(oTop - dragSlotTop) < dragSlotH * 0.5) continue
+          const oLeft = candEl.offsetLeft
+          const oW = candEl.offsetWidth
+          if (
+            dragCenterY >= oTop + 2 &&
+            dragCenterY <= oTop + oH - 2 &&
+            px >= oLeft &&
+            px <= oLeft + oW
+          ) {
+            targetKey = candKey
+            break
+          }
+        }
+      }
+
+      if (targetKey) {
+        const fromGlobal = sess.order.indexOf(sess.key)
+        const toGlobal = sess.order.indexOf(targetKey)
+        if (fromGlobal !== -1 && toGlobal !== -1 && fromGlobal !== toGlobal) {
+          snapshotVisualPositionsBeforeSwap(sess.key)
+          const nextOrder = sess.order.slice()
+          const [moved] = nextOrder.splice(fromGlobal, 1)
+          nextOrder.splice(toGlobal, 0, moved)
+          sess.order = nextOrder
+          setLiveOrder(nextOrder)
+          return
+        }
+      }
+    }
+
+    const dx = desiredViewportLeft - (listRect.left + dragEl.offsetLeft)
+    const dy = desiredViewportTop - (listRect.top + dragEl.offsetTop)
+    dragEl.style.transition = 'none'
+    dragEl.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(1.03)`
+  }, [snapshotVisualPositionsBeforeSwap])
+
+  // 每次 liveOrder 实时换位后，在浏览器绘制前无闪烁修正拖拽项位移，并同步播放底栏 1D + 抽屉 2D FLIP 滑动
+  useLayoutEffect(() => {
+    const sess = dragSessionRef.current
+    if (!sess || !sess.active || !liveOrder) return
+
+    const strip = capsuleStripRef.current
+    const listEl = drawerModelListRef.current
+
+    if (sess.mode === 'bar' && strip) {
+      const stripRect = strip.getBoundingClientRect()
+      const dragEl = capsuleRefs.current.get(sess.key)
+      if (dragEl) {
+        const desiredViewportLeft = sess.currentX - sess.grabOffsetX
+        const slotViewportLeft = stripRect.left - strip.scrollLeft + dragEl.offsetLeft
+        const dx = desiredViewportLeft - slotViewportLeft
+        dragEl.style.transition = 'none'
+        dragEl.style.transform = `translate3d(${dx}px, 0, 0) scale(1.025)`
+      }
+    } else if (sess.mode === 'drawer' && listEl) {
+      const listRect = listEl.getBoundingClientRect()
+      const dragEl = drawerModelChipRefs.current.get(sess.key)
+      if (dragEl) {
+        const dx = sess.currentX - sess.grabOffsetX - (listRect.left + dragEl.offsetLeft)
+        const dy = sess.currentY - sess.grabOffsetY - (listRect.top + dragEl.offsetTop)
+        dragEl.style.transition = 'none'
+        dragEl.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(1.03)`
+      }
+    }
+
+    const animatedNodes: HTMLDivElement[] = []
+
+    const prevBarMap = prevBarLeftsRef.current
+    if (prevBarMap.size > 0) {
+      prevBarLeftsRef.current = new Map()
+      for (const [k, oldX] of prevBarMap.entries()) {
+        if (sess.mode === 'bar' && k === sess.key) continue
+        const node = capsuleRefs.current.get(k)
+        if (!node) continue
+        const deltaX = oldX - node.offsetLeft
+        if (Math.abs(deltaX) > 0.5) {
+          node.style.transition = 'none'
+          node.style.transform = `translate3d(${deltaX}px, 0, 0)`
+          animatedNodes.push(node)
+        }
+      }
+    }
+
+    const prevDrawerMap = prevDrawerPosRef.current
+    if (prevDrawerMap.size > 0) {
+      prevDrawerPosRef.current = new Map()
+      for (const [k, oldPos] of prevDrawerMap.entries()) {
+        if (sess.mode === 'drawer' && k === sess.key) continue
+        const node = drawerModelChipRefs.current.get(k)
+        if (!node) continue
+        const deltaX = oldPos.x - node.offsetLeft
+        const deltaY = oldPos.y - node.offsetTop
+        if (Math.abs(deltaX) > 0.5 || Math.abs(deltaY) > 0.5) {
+          node.style.transition = 'none'
+          node.style.transform = `translate3d(${deltaX}px, ${deltaY}px, 0)`
+          animatedNodes.push(node)
+        }
+      }
+    }
+
+    if (animatedNodes.length > 0) {
+      void (strip?.offsetWidth ?? listEl?.offsetWidth)
+      for (const node of animatedNodes) {
+        node.style.transition = 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)'
+        node.style.transform = 'translate3d(0, 0, 0)'
+      }
+    }
+  }, [liveOrder])
+
+  const startModelPointerDrag = (
+    key: string,
+    mode: 'bar' | 'drawer',
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    const activeChoices = mode === 'drawer' ? visibleDrawerChoices : allModelChoices
+    if (e.button !== 0 || activeChoices.length <= 1) return
+    const el =
+      mode === 'drawer' ? drawerModelChipRefs.current.get(key) : capsuleRefs.current.get(key)
+    if (!el) return
+
+    const rect = el.getBoundingClientRect()
+    const initialOrder = allModelChoices.map((c) => c.key)
+    const visibleKeySet = new Set(activeChoices.map((c) => c.key))
+    const isTouch = e.pointerType === 'touch'
+
+    dragSessionRef.current = {
+      key,
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      currentX: e.clientX,
+      currentY: e.clientY,
+      grabOffsetX: e.clientX - rect.left,
+      grabOffsetY: e.clientY - rect.top,
+      active: false,
+      order: initialOrder,
+      visibleKeySet,
+      rafId: null,
+    }
+
+    const runEdgeAutoScroll = () => {
+      const cur = dragSessionRef.current
+      const strip = capsuleStripRef.current
+      if (!cur || !cur.active || cur.mode !== 'bar' || !strip) return
+
+      const sr = strip.getBoundingClientRect()
+      const edgeZone = 44
+      let speed = 0
+      if (cur.currentX < sr.left + edgeZone) {
+        speed = -Math.ceil(((sr.left + edgeZone - cur.currentX) / edgeZone) * 10)
+      } else if (cur.currentX > sr.right - edgeZone) {
+        speed = Math.ceil(((cur.currentX - (sr.right - edgeZone)) / edgeZone) * 10)
+      }
+
+      if (speed !== 0) {
+        const prevScroll = strip.scrollLeft
+        strip.scrollLeft += speed
+        if (strip.scrollLeft !== prevScroll) {
+          syncDraggedModelAndMaybeSwap()
+        }
+      }
+      cur.rafId = requestAnimationFrame(runEdgeAutoScroll)
+    }
+
+    const onWindowMove = (ev: PointerEvent) => {
+      const cur = dragSessionRef.current
+      if (!cur) return
+      const dx = ev.clientX - cur.startX
+      const dy = ev.clientY - cur.startY
+
+      if (!cur.active) {
+        if (cur.mode === 'bar' && isTouch && Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 6) {
+          cleanupDrag(false)
+          return
+        }
+        const dist = cur.mode === 'drawer' ? Math.hypot(dx, dy) : Math.abs(dx)
+        if (dist < 5) return
+
+        cur.active = true
+        justDraggedRef.current = true
+        setDragState({ key: cur.key, mode: cur.mode })
+        setLiveOrder(cur.order)
+        document.body.style.userSelect = 'none'
+        document.body.style.cursor = 'grabbing'
+        if (cur.mode === 'bar') {
+          cur.rafId = requestAnimationFrame(runEdgeAutoScroll)
+        }
+      }
+
+      ev.preventDefault()
+      cur.currentX = ev.clientX
+      cur.currentY = ev.clientY
+      syncDraggedModelAndMaybeSwap()
+    }
+
+    const cleanupDrag = (commit: boolean) => {
+      window.removeEventListener('pointermove', onWindowMove)
+      window.removeEventListener('pointerup', onWindowUp)
+      window.removeEventListener('pointercancel', onWindowCancel)
+
+      const cur = dragSessionRef.current
+      dragSessionRef.current = null
+      if (!cur) return
+
+      if (cur.rafId !== null) {
+        cancelAnimationFrame(cur.rafId)
+      }
+
+      if (cur.active) {
+        document.body.style.userSelect = ''
+        document.body.style.cursor = ''
+
+        const dragEl =
+          cur.mode === 'drawer'
+            ? drawerModelChipRefs.current.get(cur.key)
+            : capsuleRefs.current.get(cur.key)
+        if (dragEl) {
+          dragEl.style.transition = 'transform 165ms cubic-bezier(0.22, 1, 0.36, 1)'
+          dragEl.style.transform = 'translate3d(0, 0, 0)'
+          const clearInline = () => {
+            if (!dragSessionRef.current) {
+              dragEl.style.transition = ''
+              dragEl.style.transform = ''
+            }
+          }
+          setTimeout(clearInline, 180)
+        }
+
+        const finalOrder = cur.order
+        if (commit) {
+          setModelOrder(finalOrder)
+        }
+        setDragState(null)
+        setLiveOrder(null)
+        requestAnimationFrame(() => {
+          syncDrawerChipRect(false)
+          setTimeout(() => {
+            justDraggedRef.current = false
+          }, 0)
+        })
+      }
+    }
+
+    const onWindowUp = () => cleanupDrag(true)
+    const onWindowCancel = () => cleanupDrag(false)
+
+    window.addEventListener('pointermove', onWindowMove, { passive: false })
+    window.addEventListener('pointerup', onWindowUp)
+    window.addEventListener('pointercancel', onWindowCancel)
+  }
+
+  const applyInspectedPatch = (patch: Partial<GenerationParams>) => {
+    if (!inspectedTarget || !inspectedSchema || !inspectedParams) return
+    const safePatch = sanitizeModelParamsPatch(inspectedSchema, inspectedParams, patch)
+    patchModelParams(inspectedTarget, safePatch)
+  }
+
+  const renderSpecialControl = (ctrl: ModelControlSpec) => {
+    if (!inspectedParams) return null
+    if (ctrl.visibleWhen && !ctrl.visibleWhen(inspectedParams)) return null
+
+    if (ctrl.kind === 'pills') {
+      const currentVal = String(inspectedParams[ctrl.key] ?? '')
+      const pillsEl = (
+        <SlidingPills
+          animateChanges={allowInnerPillSlide}
+          value={currentVal}
+          onChange={(nextVal) =>
+            applyInspectedPatch({ [ctrl.key]: nextVal } as Partial<GenerationParams>)
+          }
+          options={ctrl.options.map((opt) => ({
+            value: opt.value,
+            label: opt.label,
+          }))}
+        />
+      )
+      return (
+        <div key={ctrl.key}>
+          <div className="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">{ctrl.label}</div>
+          {ctrl.options.length > 18 ? (
+            <div className="max-h-36 overflow-y-auto pr-1">{pillsEl}</div>
+          ) : (
+            pillsEl
+          )}
+        </div>
+      )
+    }
+
+    if (ctrl.kind === 'boolean') {
+      const rawVal = inspectedParams[ctrl.key] as boolean | null | undefined
+      const encodedVal = rawVal == null ? '__null__' : rawVal ? 'true' : 'false'
+      const boolOptions = [
+        ...(ctrl.allowDefault ? [{ value: '__null__', label: t('默认', 'Default') }] : []),
+        { value: 'false', label: ctrl.falseLabel || t('关闭', 'Off') },
+        { value: 'true', label: ctrl.trueLabel || t('开启', 'On') },
+      ]
+      return (
+        <div key={ctrl.key}>
+          <div className="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">{ctrl.label}</div>
+          <SlidingPills
+            animateChanges={allowInnerPillSlide}
+            value={encodedVal}
+            onChange={(next) =>
+              applyInspectedPatch({
+                [ctrl.key]: next === '__null__' ? null : next === 'true',
+              } as Partial<GenerationParams>)
+            }
+            options={boolOptions}
+          />
+        </div>
+      )
+    }
+
+    if (ctrl.kind === 'number') {
+      const numVal = inspectedParams[ctrl.key] as number | null | undefined
+      return (
+        <div key={ctrl.key}>
+          <div className="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">{ctrl.label}</div>
+          <input
+            type="number"
+            min={ctrl.min}
+            max={ctrl.max}
+            step={ctrl.step ?? 1}
+            value={numVal ?? ''}
+            placeholder={ctrl.placeholder || t('默认', 'Default')}
+            onChange={(e) =>
+              applyInspectedPatch({
+                [ctrl.key]: e.target.value === '' ? null : Number(e.target.value),
+              } as Partial<GenerationParams>)
+            }
+            className="w-full max-w-[180px] rounded-lg bg-[var(--surface-card)] px-2.5 py-1 text-xs text-[var(--fg)] placeholder:text-[var(--fg-subtle)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--border-strong)] tabular-nums"
+          />
+        </div>
+      )
+    }
+
+    if (ctrl.kind === 'text') {
+      const strVal = String(inspectedParams[ctrl.key] ?? '')
+      return (
+        <div key={ctrl.key} className={ctrl.fullWidth ? 'md:col-span-2 lg:col-span-3' : ''}>
+          <div className="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">{ctrl.label}</div>
+          <input
+            type="text"
+            value={strVal}
+            placeholder={ctrl.placeholder || ''}
+            onChange={(e) =>
+              applyInspectedPatch({ [ctrl.key]: e.target.value } as Partial<GenerationParams>)
+            }
+            className="w-full rounded-lg bg-[var(--surface-card)] px-3 py-1.5 text-xs text-[var(--fg)] placeholder:text-[var(--fg-subtle)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--border-strong)]"
+          />
+        </div>
+      )
+    }
+    return null
+  }
+
+  const openPopoverFor = (targetKey?: string) => {
+    if (targetKey && editingTargetKey === targetKey) {
+      setEditingTargetKey(null)
+      return
+    }
+    const fallback =
+      targetKey ||
+      (selectedTargets[0] ? modelTargetKey(selectedTargets[0]) : allModelChoices[0]?.key) ||
+      '__picker__'
+    setEditingTargetKey(editingTargetKey && !targetKey ? null : fallback)
+  }
+
+  const handleMaterialDrop = async (e: React.DragEvent) => {
+    e.preventDefault()
+    setMaterialDragOver(false)
+    const comparePayload = readDragCompare(e.dataTransfer)
+    if (comparePayload?.assetId) {
+      const resolved = await resolveAssetForSession(comparePayload.assetId, activeSessionId)
+      if (resolved) {
+        setMaterialFilter('uploaded')
+        if (resolved.createdNew) {
+          showToast(t('已从对比台导入为本工作区参考图', 'Imported from Compare as reference'), 'success')
+        } else {
+          showToast(t('该图已在当前工作区中', 'Image is already in this workspace'), 'info')
+        }
+      }
+      return
+    }
+    const files = extractImageFilesFromTransfer(e.dataTransfer)
+    if (files.length) {
+      await uploadMaterialFiles(files, activeSessionId)
+      setMaterialFilter('uploaded')
+    }
+  }
+
+  const displayedMaterials = useMemo(() => {
+    if (!liveMaterialOrder) return sessionMaterials
+    const rank = new Map<string, number>()
+    liveMaterialOrder.forEach((id, idx) => rank.set(id, idx))
+    return sessionMaterials
+      .slice()
+      .sort((a, b) => (rank.get(a.id) ?? 99999) - (rank.get(b.id) ?? 99999))
+  }, [sessionMaterials, liveMaterialOrder])
+
+  const materialAssetIds = displayedMaterials.map((m) => m.id)
+
+  const syncDraggedMaterialInStrip = useCallback(() => {
+    const sess = materialDragRef.current
+    const strip = materialStripRef.current
+    if (!sess || !sess.active || sess.mode !== 'reorder' || !strip) return
+
+    const dragEl = materialThumbRefs.current.get(sess.assetId)
+    if (!dragEl) return
+
+    const stripRect = strip.getBoundingClientRect()
+    const desiredViewportLeft = sess.currentX - sess.grabOffsetX
+    const desiredStripX = desiredViewportLeft - stripRect.left + strip.scrollLeft
+    const dragWidth = dragEl.offsetWidth
+    const draggedLeft = desiredStripX
+    const draggedRight = desiredStripX + dragWidth
+
+    const order = sess.order
+    const idx = order.indexOf(sess.assetId)
+    if (idx !== -1) {
+      let swapWith = -1
+      if (idx < order.length - 1) {
+        const nextEl = materialThumbRefs.current.get(order[idx + 1])
+        if (nextEl && draggedRight > nextEl.offsetLeft + nextEl.offsetWidth * 0.5) {
+          swapWith = idx + 1
+        }
+      }
+      if (swapWith === -1 && idx > 0) {
+        const prevEl = materialThumbRefs.current.get(order[idx - 1])
+        if (prevEl && draggedLeft < prevEl.offsetLeft + prevEl.offsetWidth * 0.5) {
+          swapWith = idx - 1
+        }
+      }
+
+      if (swapWith !== -1) {
+        const leftMap = new Map<string, number>()
+        for (const [k, node] of materialThumbRefs.current.entries()) {
+          if (k === sess.assetId) continue
+          const r = node.getBoundingClientRect()
+          leftMap.set(k, r.left - stripRect.left + strip.scrollLeft)
+        }
+        prevMaterialLeftsRef.current = leftMap
+
+        const nextOrder = order.slice()
+        const [moved] = nextOrder.splice(idx, 1)
+        nextOrder.splice(swapWith, 0, moved)
+        sess.order = nextOrder
+        setLiveMaterialOrder(nextOrder)
+        return
+      }
+    }
+
+    const slotViewportLeft = stripRect.left - strip.scrollLeft + dragEl.offsetLeft
+    const dx = desiredViewportLeft - slotViewportLeft
+    dragEl.style.transition = 'none'
+    dragEl.style.transform = `translate3d(${dx}px, 0, 0) scale(1.04)`
+  }, [])
+
+  // 素材条内每次 liveMaterialOrder 实时换位后，修正拖拽缩略图位移并播放相邻素材 1D FLIP 滑动
+  useLayoutEffect(() => {
+    const sess = materialDragRef.current
+    const strip = materialStripRef.current
+    if (!sess || !sess.active || sess.mode !== 'reorder' || !strip || !liveMaterialOrder) return
+
+    const stripRect = strip.getBoundingClientRect()
+    const dragEl = materialThumbRefs.current.get(sess.assetId)
+    if (dragEl) {
+      const desiredViewportLeft = sess.currentX - sess.grabOffsetX
+      const slotViewportLeft = stripRect.left - strip.scrollLeft + dragEl.offsetLeft
+      const dx = desiredViewportLeft - slotViewportLeft
+      dragEl.style.transition = 'none'
+      dragEl.style.transform = `translate3d(${dx}px, 0, 0) scale(1.04)`
+    }
+
+    const prevMap = prevMaterialLeftsRef.current
+    if (prevMap.size === 0) return
+    prevMaterialLeftsRef.current = new Map()
+
+    const animatedNodes: HTMLDivElement[] = []
+    for (const [k, oldX] of prevMap.entries()) {
+      if (k === sess.assetId) continue
+      const node = materialThumbRefs.current.get(k)
+      if (!node) continue
+      const deltaX = oldX - node.offsetLeft
+      if (Math.abs(deltaX) > 0.5) {
+        node.style.transition = 'none'
+        node.style.transform = `translate3d(${deltaX}px, 0, 0)`
+        animatedNodes.push(node)
+      }
+    }
+
+    if (animatedNodes.length > 0) {
+      void strip.offsetWidth
+      for (const node of animatedNodes) {
+        node.style.transition = 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)'
+        node.style.transform = 'translate3d(0, 0, 0)'
+      }
+    }
+  }, [liveMaterialOrder])
+
+  // 切入悬浮转移态时在绘制前立刻锚定悬浮卡片坐标，零首帧跳闪
+  useLayoutEffect(() => {
+    const sess = materialDragRef.current
+    const ghost = floatingGhostRef.current
+    if (!sess || !sess.active || sess.mode !== 'transfer' || !ghost) return
+    ghost.style.transform = `translate3d(${sess.currentX - 40}px, ${sess.currentY - 40}px, 0)`
+  }, [materialDragUi?.mode, materialDragUi?.assetId])
+
+  const startMaterialPointerDrag = (asset: AssetMeta, e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    const targetEl = e.target as HTMLElement | null
+    if (targetEl?.closest('[data-no-drag="true"]')) return
+
+    const thumbEl = materialThumbRefs.current.get(asset.id)
+    if (!thumbEl) return
+
+    const rect = thumbEl.getBoundingClientRect()
+    const initialOrder = sessionMaterials.map((m) => m.id)
+    const canReorder = initialOrder.length > 1
+    const payload: DragAssetPayload = {
+      assetId: asset.id,
+      sourceType: 'material',
+      sessionId: activeSessionId,
+      label:
+        asset.source === 'generated' ? t('会话成品', 'Session Output') : t('参考素材', 'Reference'),
+      sublabel: asset.width && asset.height ? `${asset.width}×${asset.height}` : undefined,
+    }
+
+    materialDragRef.current = {
+      assetId: asset.id,
+      sessionId: activeSessionId,
+      payload,
+      startX: e.clientX,
+      startY: e.clientY,
+      currentX: e.clientX,
+      currentY: e.clientY,
+      grabOffsetX: e.clientX - rect.left,
+      grabOffsetY: e.clientY - rect.top,
+      active: false,
+      mode: canReorder ? 'reorder' : 'transfer',
+      canReorder,
+      initialOrder,
+      order: initialOrder.slice(),
+      rafId: null,
+      hoverTarget: null,
+    }
+
+    const runMaterialEdgeAutoScroll = () => {
+      const cur = materialDragRef.current
+      const strip = materialStripRef.current
+      if (!cur || !cur.active || cur.mode !== 'reorder' || !strip) return
+
+      const sr = strip.getBoundingClientRect()
+      const edgeZone = 48
+      let speed = 0
+      if (cur.currentX < sr.left + edgeZone) {
+        speed = -Math.ceil(((sr.left + edgeZone - cur.currentX) / edgeZone) * 10)
+      } else if (cur.currentX > sr.right - edgeZone) {
+        speed = Math.ceil(((cur.currentX - (sr.right - edgeZone)) / edgeZone) * 10)
+      }
+
+      if (speed !== 0) {
+        const prevScroll = strip.scrollLeft
+        strip.scrollLeft += speed
+        if (strip.scrollLeft !== prevScroll) {
+          syncDraggedMaterialInStrip()
+        }
+      }
+      cur.rafId = requestAnimationFrame(runMaterialEdgeAutoScroll)
+    }
+
+    const evaluateMode = (clientX: number, clientY: number) => {
+      const cur = materialDragRef.current
+      if (!cur) return { nextMode: 'transfer' as const, externalTarget: null }
+      const externalTarget = findExternalDropTargetAt(clientX, clientY)
+      const stripRect = materialStripRef.current?.getBoundingClientRect()
+      const outsideStrip =
+        !stripRect ||
+        clientY < stripRect.top - 26 ||
+        clientY > stripRect.bottom + 44 ||
+        clientX > stripRect.right + 14 ||
+        clientX < stripRect.left - 24
+      const nextMode: 'reorder' | 'transfer' =
+        !cur.canReorder || externalTarget !== null || outsideStrip ? 'transfer' : 'reorder'
+      return { nextMode, externalTarget }
+    }
+
+    const onWindowMove = (ev: PointerEvent) => {
+      const cur = materialDragRef.current
+      if (!cur) return
+      const dx = ev.clientX - cur.startX
+      const dy = ev.clientY - cur.startY
+
+      if (!cur.active) {
+        if (Math.hypot(dx, dy) < 6) return
+
+        recentMaterialClickRef.current = null
+        cur.active = true
+        materialJustDraggedRef.current = true
+        cur.currentX = ev.clientX
+        cur.currentY = ev.clientY
+        document.body.style.userSelect = 'none'
+        document.body.style.cursor = 'grabbing'
+
+        const { nextMode, externalTarget } = evaluateMode(ev.clientX, ev.clientY)
+        cur.mode = nextMode
+        if (nextMode === 'reorder') {
+          setLiveMaterialOrder(cur.order)
+          setMaterialDragUi({ assetId: cur.assetId, mode: 'reorder', dropKind: null })
+          cur.rafId = requestAnimationFrame(runMaterialEdgeAutoScroll)
+        } else {
+          cur.hoverTarget = externalTarget
+          setPointerAssetHover(externalTarget)
+          setMaterialDragUi({
+            assetId: cur.assetId,
+            mode: 'transfer',
+            dropKind: externalTarget?.kind ?? null,
+          })
+        }
+      }
+
+      ev.preventDefault()
+      cur.currentX = ev.clientX
+      cur.currentY = ev.clientY
+
+      const { nextMode, externalTarget } = evaluateMode(ev.clientX, ev.clientY)
+
+      if (nextMode !== cur.mode) {
+        if (nextMode === 'transfer') {
+          if (cur.rafId !== null) {
+            cancelAnimationFrame(cur.rafId)
+            cur.rafId = null
+          }
+          for (const node of materialThumbRefs.current.values()) {
+            node.style.transition = ''
+            node.style.transform = ''
+          }
+          // 拖出素材条进入外部落点转移态时，自动还原条内临时换位，避免拖去对比/加参考时误打乱顺序
+          if (cur.order.join(',') !== cur.initialOrder.join(',')) {
+            cur.order = cur.initialOrder.slice()
+          }
+          setLiveMaterialOrder(null)
+          cur.mode = 'transfer'
+          cur.hoverTarget = externalTarget
+          setPointerAssetHover(externalTarget)
+          setMaterialDragUi({
+            assetId: cur.assetId,
+            mode: 'transfer',
+            dropKind: externalTarget?.kind ?? null,
+          })
+        } else {
+          cur.hoverTarget = null
+          setPointerAssetHover(null)
+          cur.mode = 'reorder'
+          setLiveMaterialOrder(cur.order)
+          setMaterialDragUi({ assetId: cur.assetId, mode: 'reorder', dropKind: null })
+          cur.rafId = requestAnimationFrame(runMaterialEdgeAutoScroll)
+          syncDraggedMaterialInStrip()
+        }
+        return
+      }
+
+      if (cur.mode === 'transfer') {
+        const ghost = floatingGhostRef.current
+        if (ghost) {
+          ghost.style.transform = `translate3d(${ev.clientX - 40}px, ${ev.clientY - 40}px, 0)`
+        }
+        if (!sameExternalDropTarget(cur.hoverTarget, externalTarget)) {
+          cur.hoverTarget = externalTarget
+          setPointerAssetHover(externalTarget)
+          setMaterialDragUi((prev) =>
+            prev ? { ...prev, dropKind: externalTarget?.kind ?? null } : prev,
+          )
+        }
+      } else {
+        syncDraggedMaterialInStrip()
+      }
+    }
+
+    const cleanupMaterialDrag = (commit: boolean) => {
+      window.removeEventListener('pointermove', onWindowMove)
+      window.removeEventListener('pointerup', onWindowUp)
+      window.removeEventListener('pointercancel', onWindowCancel)
+      abortMaterialDragRef.current = null
+
+      const cur = materialDragRef.current
+      materialDragRef.current = null
+      if (!cur) return
+
+      if (cur.rafId !== null) {
+        cancelAnimationFrame(cur.rafId)
+      }
+
+      if (cur.active) {
+        document.body.style.userSelect = ''
+        document.body.style.cursor = ''
+        setPointerAssetHover(null)
+
+        if (cur.mode === 'transfer') {
+          if (commit) {
+            const finalTarget =
+              cur.hoverTarget || findExternalDropTargetAt(cur.currentX, cur.currentY)
+            if (finalTarget) {
+              emitPointerAssetDrop({ target: finalTarget, payload: cur.payload })
+            }
+          }
+        } else {
+          const dragEl = materialThumbRefs.current.get(cur.assetId)
+          if (dragEl) {
+            dragEl.style.transition = 'transform 165ms cubic-bezier(0.22, 1, 0.36, 1)'
+            dragEl.style.transform = 'translate3d(0, 0, 0)'
+            const clearInline = () => {
+              if (!materialDragRef.current) {
+                dragEl.style.transition = ''
+                dragEl.style.transform = ''
+              }
+            }
+            setTimeout(clearInline, 180)
+          }
+          const finalOrder = cur.order
+          if (commit && finalOrder.join(',') !== cur.initialOrder.join(',')) {
+            void reorderSessionAssets(cur.sessionId, finalOrder)
+          }
+        }
+
+        setMaterialDragUi(null)
+        setLiveMaterialOrder(null)
+        requestAnimationFrame(() => {
+          setTimeout(() => {
+            materialJustDraggedRef.current = false
+          }, 0)
+        })
+      }
+    }
+
+    const onWindowUp = () => cleanupMaterialDrag(true)
+    const onWindowCancel = () => cleanupMaterialDrag(false)
+    abortMaterialDragRef.current = () => cleanupMaterialDrag(false)
+
+    window.addEventListener('pointermove', onWindowMove, { passive: false })
+    window.addEventListener('pointerup', onWindowUp)
+    window.addEventListener('pointercancel', onWindowCancel)
+  }
+
+  const openMaterialFullscreen = (assetId: string) => {
+    const now = Date.now()
+    recentMaterialClickRef.current = null
+    if (
+      lastMaterialPreviewRef.current?.assetId === assetId &&
+      now - lastMaterialPreviewRef.current.at < 350
+    ) {
+      return
+    }
+    lastMaterialPreviewRef.current = { assetId, at: now }
+    onRevertLastMaterialPick?.(assetId)
+    try {
+      window.getSelection()?.removeAllRanges()
+    } catch {
+      // ignore
+    }
+    onPreviewAsset(assetId, materialAssetIds)
+  }
+
+  const handleMaterialThumbClick = (e: React.MouseEvent, assetId: string) => {
+    // 键盘触发（Enter/Space）直接加入参考图
+    if (e.detail === 0) {
+      recentMaterialClickRef.current = null
+      onPickMaterial(assetId)
+      return
+    }
+    const recent = recentMaterialClickRef.current
+    const isRapidSecondClick =
+      e.detail >= 2 || (!!recent && recent.assetId === assetId && Date.now() - recent.at <= 360)
+    if (isRapidSecondClick) {
+      openMaterialFullscreen(assetId)
+      return
+    }
+    recentMaterialClickRef.current = { assetId, at: Date.now() }
+    onPickMaterial(assetId)
+  }
+
+  const handleMaterialThumbDoubleClick = (assetId: string) => {
+    openMaterialFullscreen(assetId)
+  }
+
+  const renderMaterialThumb = (asset: AssetMeta) => {
+    const isFlashed = flashedAssetId === asset.id
+    const isDraggingThis = materialDragUi?.assetId === asset.id
+    const isReorderingThis = isDraggingThis && materialDragUi?.mode === 'reorder'
+    const isTransferringThis = isDraggingThis && materialDragUi?.mode === 'transfer'
+    const isAnyMaterialDragging = materialDragUi !== null
+    return (
+      <div
+        key={asset.id}
+        ref={(node) => {
+          if (node) materialThumbRefs.current.set(asset.id, node)
+          else materialThumbRefs.current.delete(asset.id)
+        }}
+        data-material-id={asset.id}
+        onPointerDown={(e) => startMaterialPointerDrag(asset, e)}
+        className={`group relative h-20 w-20 shrink-0 overflow-hidden rounded-xl bg-[var(--ps-img-bg)] border border-[var(--ps-edge)] select-none ${
+          isReorderingThis
+            ? 'z-30 ring-2 ring-[var(--primary)] shadow-[var(--shadow-pop)] cursor-grabbing'
+            : isTransferringThis
+              ? 'opacity-35 scale-95 transition duration-150 cursor-grabbing'
+              : isFlashed
+                ? 'jump-flash ring-2 ring-[var(--fg)] transition cursor-grab'
+                : 'transition hover:opacity-95 cursor-grab'
+        }`}
+        title={t(
+          '单击加为当前层参考图 · 双击全屏查看 · 按住左右拖动调顺序 · 拖向任意层、右侧对比台或左侧其他工作区可直接导入',
+          'Click to add as reference · Double-click for fullscreen · Drag horizontally to reorder · Drag to any layer, Compare, or another workspace',
+        )}
+      >
+        <button
+          type="button"
+          onClick={(e) => handleMaterialThumbClick(e, asset.id)}
+          onDoubleClick={() => handleMaterialThumbDoubleClick(asset.id)}
+          className={`h-full w-full block ${isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'}`}
+        >
+          <AssetImg
+            assetId={asset.id}
+            variant="thumb"
+            draggable={false}
+            className="h-full w-full object-cover select-none"
+          />
+        </button>
+
+        {/* 右上角：删除 */}
+        {!isAnyMaterialDragging && (
+          <button
+            type="button"
+            data-no-drag="true"
+            title={t('删除素材', 'Delete asset')}
+            onClick={(e) => {
+              e.stopPropagation()
+              recentMaterialClickRef.current = null
+              void deleteAssetWithUndo(asset.id)
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="absolute top-1 right-1 rounded-md bg-black/68 p-1 text-zinc-200 opacity-0 backdrop-blur-xs transition group-hover:opacity-100 hover:bg-rose-600 hover:text-white cursor-pointer"
+          >
+            <Trash2 className="h-3 w-3" />
+          </button>
+        )}
+
+        {/* 左下角：收藏（已收藏常亮，未收藏悬停显示） */}
+        {!isAnyMaterialDragging && (
+          <button
+            type="button"
+            data-no-drag="true"
+            title={asset.favorite ? t('取消收藏', 'Unfavorite') : t('收藏', 'Favorite')}
+            onClick={(e) => {
+              e.stopPropagation()
+              recentMaterialClickRef.current = null
+              void toggleFavorite(asset.id)
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className={`absolute bottom-1 left-1 rounded-md bg-black/68 p-1 backdrop-blur-xs transition cursor-pointer ${
+              asset.favorite
+                ? 'opacity-100 text-amber-400 hover:bg-black/85'
+                : 'opacity-0 text-zinc-200 group-hover:opacity-100 hover:bg-black/85 hover:text-amber-300'
+            }`}
+          >
+            <Star className={`h-3 w-3 ${asset.favorite ? 'fill-current' : ''}`} />
+          </button>
+        )}
+
+        {/* 右下角：全屏放大（对比请直接拖动到右侧对比台） */}
+        {!isAnyMaterialDragging && (
+          <button
+            type="button"
+            data-no-drag="true"
+            title={t('全屏查看原图', 'View fullscreen')}
+            onClick={(e) => {
+              e.stopPropagation()
+              recentMaterialClickRef.current = null
+              onPreviewAsset(asset.id, materialAssetIds)
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="absolute bottom-1 right-1 rounded-md bg-black/68 p-1 text-zinc-200 opacity-0 backdrop-blur-xs transition group-hover:opacity-100 hover:bg-black/90 hover:text-white cursor-pointer"
+          >
+            <Maximize2 className="h-3 w-3" />
+          </button>
+        )}
+      </div>
+    )
+  }
+
+  const isDraggingInspectedInDrawer =
+    dragState?.mode === 'drawer' && dragState.key === inspectedKey
+
+  return (
+    <div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)]">
+      {/* 上半层：本会话素材条（默认参考图 → 成品 → 收藏 → 全部） */}
+      <div
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes('Files') || hasCompareDrag(e.dataTransfer)) {
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'copy'
+            setMaterialDragOver(true)
+          }
+        }}
+        onDragLeave={() => setMaterialDragOver(false)}
+        onDrop={(e) => void handleMaterialDrop(e)}
+        className={`border-b border-[var(--border)] px-4 py-2.5 transition ${
+          materialDragOver ? 'bg-[var(--accent-soft)]' : ''
+        }`}
+      >
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="text-[11px] font-medium text-[var(--fg-muted)]">
+              {t('会话素材', 'Assets')}
+            </span>
+            <SlidingPills
+              variant="track"
+              value={materialFilter}
+              onChange={setMaterialFilter}
+              options={(
+                [
+                  ['uploaded', t('参考图', 'Refs'), tabCounts.uploaded],
+                  ['generated', t('成品', 'Outputs'), tabCounts.generated],
+                  ['fav', t('收藏', 'Saved'), tabCounts.fav],
+                  ['all', t('全部', 'All'), tabCounts.all],
+                ] as const
+              ).map(([key, label, count]) => ({
+                value: key,
+                label: (
+                  <>
+                    <span>{label}</span>
+                    {count > 0 && (
+                      <span className="text-[10px] opacity-65 tabular-nums">{count}</span>
+                    )}
+                  </>
+                ),
+              }))}
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="flex items-center gap-1.5 rounded-lg bg-[var(--surface-2)] px-2.5 py-1 text-[11px] font-medium text-[var(--fg)] transition hover:bg-[var(--surface-hover)] cursor-pointer"
+          >
+            <Upload className="h-3 w-3" />
+            {t('上传参考图', 'Upload Ref')}
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={async (e) => {
+              const files = Array.from(e.target.files || [])
+              e.target.value = ''
+              if (files.length) {
+                await uploadMaterialFiles(files, activeSessionId)
+                setMaterialFilter('uploaded')
+              }
+            }}
+          />
+        </div>
+
+        <div
+          ref={materialStripRef}
+          onClickCapture={(e) => {
+            if (materialJustDraggedRef.current) {
+              e.stopPropagation()
+              e.preventDefault()
+            }
+          }}
+          onWheel={(e) => {
+            const strip = materialStripRef.current
+            if (!strip) return
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && strip.scrollWidth > strip.clientWidth) {
+              strip.scrollLeft += e.deltaY
+            }
+          }}
+          className="relative flex items-center gap-2.5 overflow-x-auto py-1 px-0.5 -my-1 -mx-0.5 select-none"
+        >
+          {displayedMaterials.length === 0 ? (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex h-20 w-full items-center justify-center gap-2 rounded-xl bg-[var(--surface-note)] text-xs text-[var(--fg-subtle)] transition hover:bg-[var(--surface-2)] hover:text-[var(--fg-muted)] cursor-pointer"
+            >
+              <ImagePlus className="h-3.5 w-3.5" />
+              {materialFilter === 'uploaded'
+                ? t(
+                    '暂无参考图 · 点击上传、拖入图片或直接 Ctrl+V 粘贴',
+                    'No reference images · Click to upload, drop files, or press Ctrl+V to paste',
+                  )
+                : t('该分类下暂无图片', 'No images in this category')}
+            </button>
+          ) : (
+            displayedMaterials.map(renderMaterialThumb)
+          )}
+        </div>
+      </div>
+
+      {/* 拖出素材条后的跨区域悬浮预览卡（指向层或右侧对比台时给出清晰落点提示） */}
+      {materialDragUi?.mode === 'transfer' &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={floatingGhostRef}
+            aria-hidden="true"
+            className="pointer-events-none fixed top-0 left-0 z-[75] flex flex-col items-center gap-1.5 will-change-transform"
+          >
+            <div className="h-20 w-20 overflow-hidden rounded-xl bg-[var(--surface-2)] ring-2 ring-[var(--primary)] shadow-[var(--shadow-pop)]">
+              <AssetImg
+                assetId={materialDragUi.assetId}
+                variant="thumb"
+                draggable={false}
+                className="h-full w-full object-cover select-none"
+              />
+            </div>
+            {materialDragUi.dropKind && (
+              <span className="whitespace-nowrap rounded-lg bg-[var(--primary)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--primary-fg)] shadow-[var(--shadow-pop)]">
+                {materialDragUi.dropKind === 'compare'
+                  ? t('松手加入对比台', 'Drop to Compare')
+                  : materialDragUi.dropKind === 'new-session'
+                    ? t('松手新建工作区并导入', 'Drop to Create Workspace')
+                    : materialDragUi.dropKind === 'session'
+                      ? t('松手导入该工作区参考图', 'Drop as Workspace Ref')
+                      : materialDragUi.dropKind === 'draft'
+                        ? t('松手加入新层参考图', 'Drop into New Layer')
+                        : t('松手加入此层参考图', 'Drop into Layer')}
+              </span>
+            )}
+          </div>,
+          document.body,
+        )}
+
+      {/* 下半层：按模型完全独立的规格胶囊条 + 零形变上推式物理参数抽屉 */}
+      <div ref={bottomBarRef} className="relative px-4 py-2.5">
+        {/* 抽屉裁切槽：底边严丝合缝对齐模型栏顶线，纯刚体上下推拉，无任何缩放形变 */}
+        {allModelChoices.length > 0 && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-full z-40 overflow-hidden px-3 pt-14 sm:px-4">
+            <div
+              ref={drawerPanelRef}
+              role="dialog"
+              aria-label={t('模型独立参数配置', 'Per-Model Parameters')}
+              aria-hidden={!drawerOpen}
+              inert={!drawerOpen ? true : undefined}
+              style={{
+                transform: drawerOpen
+                  ? 'translate3d(0, 0, 0)'
+                  : 'translate3d(0, calc(100% + 2px), 0)',
+                boxShadow: drawerOpen ? 'var(--shadow-drawer)' : 'none',
+                transition: drawerOpen
+                  ? 'transform 215ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 215ms ease'
+                  : 'transform 185ms cubic-bezier(0.32, 0.72, 0, 1), box-shadow 150ms ease',
+                willChange: 'transform',
+              }}
+              className={`max-h-[68vh] overflow-y-auto rounded-t-2xl border border-b-0 border-[var(--border-strong)] bg-[var(--elevated)] px-5 pt-2.5 pb-5 ${
+                drawerOpen ? 'pointer-events-auto' : 'pointer-events-none'
+              }`}
+            >
+              {/* 顶部抽屉把手（点击亦可推回） */}
+              <div className="mb-2 flex justify-center">
+                <button
+                  type="button"
+                  title={t('收起参数抽屉', 'Close parameter drawer')}
+                  onClick={() => setEditingTargetKey(null)}
+                  className="group py-1 px-4 cursor-pointer"
+                >
+                  <span className="block h-1 w-9 rounded-full bg-[var(--border-strong)] transition group-hover:bg-[var(--fg-subtle)]" />
+                </button>
+              </div>
+
+              <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--border)]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <SlidersHorizontal className="h-4 w-4 text-[var(--fg-muted)]" />
+                  <span className="text-xs font-semibold text-[var(--fg)]">
+                    {t('模型独立参数', 'Model Parameters')}
+                  </span>
+                  <span className="text-[11px] text-[var(--fg-subtle)]">
+                    {t(
+                      '按住模型块可直接拖动排序 · 点空白处推回',
+                      'Hold & drag models to reorder · Click outside to close',
+                    )}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {selectedTargets.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearSelectedTargets}
+                      className="rounded-lg bg-[var(--surface-2)] px-2.5 py-1 text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
+                    >
+                      {t('置空已选', 'Clear Selection')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingTargetKey(null)
+                      onOpenProviders()
+                    }}
+                    className="flex items-center gap-1 rounded-lg bg-[var(--surface-2)] px-2.5 py-1 text-[11px] font-medium text-[var(--fg)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                  >
+                    <Sliders className="h-3 w-3" />
+                    {t('管理通道', 'Channels')}
+                  </button>
+                </div>
+              </div>
+
+              {/* 多渠道时提供通道快速筛选胶囊（默认「全部通道」混排，支持跨通道自由拖拽排序） */}
+              {hasMultiProviders && (
+                <div className="mb-2.5 flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-medium text-[var(--fg-subtle)]">
+                    {t('通道筛选', 'Channel')}
+                  </span>
+                  <SlidingPills
+                    variant="track"
+                    animateChanges={allowInnerPillSlide}
+                    value={drawerChannelFilter}
+                    onChange={setDrawerChannelFilter}
+                    options={[
+                      {
+                        value: '__all__',
+                        label: (
+                          <>
+                            <span>{t('全部通道', 'All')}</span>
+                            <span className="text-[10px] opacity-65 tabular-nums">
+                              {allModelChoices.length}
+                            </span>
+                          </>
+                        ),
+                      },
+                      ...providers
+                        .filter((p) => p.models.length > 0)
+                        .map((p) => ({
+                          value: p.id,
+                          label: (
+                            <>
+                              <span>{p.name}</span>
+                              <span className="text-[10px] opacity-65 tabular-nums">
+                                {p.models.length}
+                              </span>
+                            </>
+                          ),
+                        })),
+                    ]}
+                  />
+                </div>
+              )}
+
+              {/* 展开态模型列表：与底栏完全同步的统一顺序，支持按住 2D 跨行拖拽实时自动排序 + 滑行高亮框 */}
+              <div
+                ref={drawerModelListRef}
+                onClickCapture={(e) => {
+                  if (justDraggedRef.current) {
+                    e.stopPropagation()
+                    e.preventDefault()
+                  }
+                }}
+                className="relative isolate mb-4 flex flex-wrap items-center gap-1.5 select-none"
+              >
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-0 left-0 z-0 rounded-xl bg-[var(--surface-2)] ring-1.5 ring-[var(--primary)]"
+                  style={{
+                    width: `${drawerChipRect.w}px`,
+                    height: `${drawerChipRect.h}px`,
+                    opacity:
+                      drawerChipRect.visible && !isDraggingInspectedInDrawer ? 1 : 0,
+                    transform: `translate3d(${drawerChipRect.x}px, ${drawerChipRect.y}px, 0)`,
+                    transition: drawerChipRect.animate
+                      ? 'transform 280ms cubic-bezier(0.32, 0.72, 0, 1), width 280ms cubic-bezier(0.32, 0.72, 0, 1), height 280ms cubic-bezier(0.32, 0.72, 0, 1), opacity 120ms ease'
+                      : 'opacity 120ms ease',
+                    willChange: 'transform, width, height',
+                  }}
+                />
+
+                {visibleDrawerChoices.map((choice) => {
+                  const isChecked = selectedTargets.some(
+                    (t) => t.providerId === choice.providerId && t.model === choice.model,
+                  )
+                  const isEditingThis = inspectedChoice?.key === choice.key
+                  const isDraggingThis =
+                    dragState?.mode === 'drawer' && dragState.key === choice.key
+                  const showProviderBadge = hasMultiProviders && drawerChannelFilter === '__all__'
+
+                  return (
+                    <div
+                      key={choice.key}
+                      ref={(node) => {
+                        if (node) drawerModelChipRefs.current.set(choice.key, node)
+                        else drawerModelChipRefs.current.delete(choice.key)
+                      }}
+                      onPointerDown={(e) => startModelPointerDrag(choice.key, 'drawer', e)}
+                      className={`group/dchip relative inline-flex items-center overflow-hidden rounded-xl border text-xs transition-colors duration-150 ${
+                        isDraggingThis
+                          ? 'z-30 border-transparent bg-[var(--surface-2)] text-[var(--fg)] ring-1.5 ring-[var(--primary)] shadow-[var(--shadow-pop)] cursor-grabbing'
+                          : isEditingThis
+                            ? 'z-10 border-transparent text-[var(--fg)]'
+                            : isChecked
+                              ? 'z-10 border-[var(--border-strong)] bg-[var(--surface-note)]/75 text-[var(--fg)]'
+                              : 'z-10 border-[var(--border)] bg-transparent text-[var(--fg-muted)] hover:text-[var(--fg)]'
+                      } ${visibleDrawerChoices.length > 1 && !isDraggingThis ? 'cursor-grab' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        title={
+                          isChecked
+                            ? t('取消勾选此模型 · 按住可拖动排序', 'Unselect model · Hold & drag to reorder')
+                            : t('勾选参与同层并发出图 · 按住可拖动排序', 'Select for concurrent generation · Hold & drag to reorder')
+                        }
+                        onClick={() =>
+                          toggleModelTarget({
+                            providerId: choice.providerId,
+                            model: choice.model,
+                          })
+                        }
+                        className={`flex h-7 w-7 items-center justify-center border-r border-[var(--border)] transition-colors duration-150 ${
+                          isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
+                        } ${
+                          isChecked
+                            ? 'bg-[var(--primary)] text-[var(--primary-fg)]'
+                            : 'hover:bg-[var(--surface-2)]'
+                        }`}
+                      >
+                        {isChecked ? (
+                          <Check className="h-3 w-3" />
+                        ) : (
+                          visibleDrawerChoices.length > 1 && (
+                            <GripVertical className="h-3 w-3 opacity-35 group-hover/dchip:opacity-75" />
+                          )
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        title={t(
+                          `原始模型 ID：${choice.model}（${choice.providerName} · 点击配置参数，按住可拖动排序）`,
+                          `Raw ID: ${choice.model} (${choice.providerName} · Click to configure, hold & drag to reorder)`,
+                        )}
+                        onClick={() => setEditingTargetKey(choice.key)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-medium ${
+                          isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
+                        }`}
+                      >
+                        {showProviderBadge && (
+                          <span className="rounded bg-[var(--surface-card)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--fg-subtle)]">
+                            {choice.providerName}
+                          </span>
+                        )}
+                        <span>{choice.displayName}</span>
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+
+              {/* 当前模型的专属参数区 */}
+              {inspectedTarget && inspectedChoice && inspectedSchema && inspectedParams && (
+                <div className="rounded-2xl bg-[var(--surface-note)] p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      {hasMultiProviders && (
+                        <span className="rounded-md bg-[var(--surface-card)] px-2 py-0.5 text-[10px] font-medium text-[var(--fg-muted)]">
+                          {inspectedChoice.providerName}
+                        </span>
+                      )}
+                      <span className="text-xs font-semibold text-[var(--fg)]">
+                        {inspectedChoice.displayName}
+                      </span>
+                      {inspectedChoice.displayName !== inspectedTarget.model && (
+                        <span
+                          className="truncate max-w-[240px] font-mono text-[10.5px] text-[var(--fg-subtle)]"
+                          title={t(
+                            `实际请求模型 ID：${inspectedTarget.model}`,
+                            `Actual API model ID: ${inspectedTarget.model}`,
+                          )}
+                        >
+                          ({inspectedTarget.model})
+                        </span>
+                      )}
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${
+                          inspectedSchema.adapted
+                            ? 'bg-[var(--surface-2)] text-[var(--fg-muted)]'
+                            : 'bg-[var(--amber-soft)] text-[var(--amber-fg)]'
+                        }`}
+                      >
+                        {inspectedSchema.familyLabel}
+                      </span>
+
+                      {/* 自定义简称内联编辑框：用 div 而非 label 包裹，保证鼠标拖动框选局部文字松手后不折叠选区 */}
+                      <div
+                        className="inline-flex items-center gap-1.5 text-[10.5px] text-[var(--fg-subtle)]"
+                        title={t(
+                          '可直接按住拖动光标框选一段文字修改（清空后回车/失焦恢复自动简称）',
+                          'Drag to select & edit alias (clear & press Enter/blur to reset)',
+                        )}
+                      >
+                        <Pencil className="h-2.5 w-2.5 shrink-0 opacity-70" />
+                        <span className="shrink-0">{t('简称', 'Alias')}</span>
+                        <ModelAliasInput
+                          providerId={inspectedTarget.providerId}
+                          model={inspectedTarget.model}
+                          widthClassName="w-32"
+                          className="text-[11px]"
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => resetModelParams(inspectedTarget)}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-[var(--fg-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)] cursor-pointer"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      {t('恢复默认', 'Reset')}
+                    </button>
+                  </div>
+
+                  {inspectedSchema.adapted ? (
+                    <>
+                      {(inspectedSchema.sizeMode === 'ratio-res' ||
+                        inspectedSchema.sizeMode === 'ratio-only' ||
+                        inspectedSchema.sizeMode === 'res-only') && (
+                        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                          {inspectedSchema.ratios.length > 0 && (
+                            <div>
+                              <div className="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">
+                                {t('宽高比', 'Aspect Ratio')}
+                              </div>
+                              <SlidingPills
+                                animateChanges={allowInnerPillSlide}
+                                value={
+                                  !inspectedParams.size
+                                    ? inspectedParams.ratio ?? ''
+                                    : '__custom_size__'
+                                }
+                                onChange={(r) => applyInspectedPatch({ ratio: r, size: '' })}
+                                options={inspectedSchema.ratios.map((r) => ({
+                                  value: r,
+                                  label: r === 'auto' ? 'Auto' : r,
+                                }))}
+                              />
+                            </div>
+                          )}
+
+                          {inspectedSchema.resolutions.length > 0 && (
+                            <div>
+                              <div className="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">
+                                {t('分辨率档位', 'Resolution')}
+                              </div>
+                              <SlidingPills
+                                animateChanges={allowInnerPillSlide}
+                                uppercase
+                                className="gap-1.5"
+                                value={
+                                  !inspectedParams.size
+                                    ? inspectedParams.resolution ?? ''
+                                    : '__custom_size__'
+                                }
+                                onChange={(res) =>
+                                  applyInspectedPatch({ resolution: res, size: '' })
+                                }
+                                options={inspectedSchema.resolutions.map((res) => ({
+                                  value: res,
+                                  label:
+                                    res === 'match_input'
+                                      ? t('跟随原图', 'Match Input')
+                                      : res,
+                                }))}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {inspectedSchema.sizeMode === 'fixed-sizes' && (
+                        <div>
+                          <div className="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">
+                            {t('尺寸规格', 'Dimensions')}
+                          </div>
+                          <SlidingPills
+                            animateChanges={allowInnerPillSlide}
+                            className="gap-1.5"
+                            value={inspectedParams.size ?? ''}
+                            onChange={(val) => applyInspectedPatch({ size: val })}
+                            options={inspectedSchema.fixedSizes.map((s) => ({
+                              value: s.value,
+                              label: s.label,
+                            }))}
+                          />
+                        </div>
+                      )}
+
+                      {(inspectedSchema.qualities.length > 0 ||
+                        inspectedSchema.formats.length > 0 ||
+                        inspectedSchema.maxCount > 1) && (
+                        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                          {inspectedSchema.qualities.length > 0 && (
+                            <div>
+                              <div className="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">
+                                {t('画质 (quality)', 'Quality')}
+                              </div>
+                              <SlidingPills
+                                animateChanges={allowInnerPillSlide}
+                                value={inspectedParams.quality ?? ''}
+                                onChange={(val) => applyInspectedPatch({ quality: val })}
+                                options={inspectedSchema.qualities.map((q) => ({
+                                  value: q.value,
+                                  label: q.label,
+                                }))}
+                              />
+                            </div>
+                          )}
+
+                          {inspectedSchema.formats.length > 0 && (
+                            <div>
+                              <div className="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">
+                                {t('输出格式 (output_format)', 'Output Format')}
+                              </div>
+                              <SlidingPills
+                                animateChanges={allowInnerPillSlide}
+                                value={inspectedParams.outputFormat ?? ''}
+                                onChange={(val) => applyInspectedPatch({ outputFormat: val })}
+                                options={inspectedSchema.formats.map((f) => ({
+                                  value: f.value,
+                                  label: f.label,
+                                }))}
+                              />
+                            </div>
+                          )}
+
+                          {inspectedSchema.maxCount > 1 &&
+                            !(
+                              inspectedSchema.supportsImage26Extras &&
+                              inspectedParams.outputFormat === 'svg'
+                            ) && (
+                              <div>
+                                <div className="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">
+                                  {t(
+                                    `单次生成张数 (1-${inspectedSchema.maxCount})`,
+                                    `Image Count (1-${inspectedSchema.maxCount})`,
+                                  )}
+                                </div>
+                                <SlidingPills
+                                  animateChanges={allowInnerPillSlide}
+                                  tabularNums
+                                  value={String(inspectedParams.n ?? 1)}
+                                  onChange={(val) => applyInspectedPatch({ n: Number(val) })}
+                                  options={[1, 2, 3, 4, 6, 8, 10, 12]
+                                    .filter((num) => num <= inspectedSchema.maxCount)
+                                    .map((num) => ({
+                                      value: String(num),
+                                      label: `×${num}`,
+                                    }))}
+                                />
+                              </div>
+                            )}
+                        </div>
+                      )}
+
+                      {inspectedSchema.controls.some(
+                        (c) => !c.visibleWhen || c.visibleWhen(inspectedParams),
+                      ) && (
+                        <div className="grid grid-cols-1 gap-4 pt-3 border-t border-[var(--border)] md:grid-cols-2 lg:grid-cols-3">
+                          {inspectedSchema.controls.map(renderSpecialControl)}
+                        </div>
+                      )}
+
+                      {/* 已适配模型的高级单模型覆盖 JSON（默认折叠保持清爽，有内容时自动展开/高亮） */}
+                      <div className="pt-2.5 border-t border-[var(--border)]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAdaptedJsonOpenKey((prev) =>
+                              prev === currentInspectedKey ? null : currentInspectedKey,
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--fg-subtle)] transition hover:text-[var(--fg)] cursor-pointer"
+                        >
+                          <Code2 className="h-3.5 w-3.5" />
+                          <span>
+                            {t(
+                              '单模型额外覆盖 JSON（高级 · 仅作用于此模型）',
+                              'Per-Model Override JSON (Advanced · applies to this model only)',
+                            )}
+                          </span>
+                          {inspectedParams.extraOptions?.trim() && (
+                            <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--accent)]">
+                              +JSON
+                            </span>
+                          )}
+                          <ChevronUp
+                            className={`h-3 w-3 transition-transform duration-180 ${
+                              adaptedJsonOpen || !!inspectedParams.extraOptions?.trim()
+                                ? 'rotate-0'
+                                : 'rotate-180'
+                            }`}
+                          />
+                        </button>
+
+                        {(adaptedJsonOpen || !!inspectedParams.extraOptions?.trim()) && (
+                          <div className="mt-2 space-y-1.5">
+                            <textarea
+                              rows={3}
+                              value={inspectedParams.extraOptions ?? ''}
+                              onChange={(e) =>
+                                patchModelParams(inspectedTarget, { extraOptions: e.target.value })
+                              }
+                              placeholder={t(
+                                '{"custom_param": true}  // 深度合并/覆盖此模型的请求字段，不影响同通道其他模型',
+                                '{"custom_param": true}  // Deep-merged into this model request without affecting sibling models',
+                              )}
+                              className="w-full resize-y rounded-xl bg-[var(--surface-card)] p-2.5 font-mono text-xs leading-relaxed text-[var(--fg)] placeholder:text-[var(--fg-subtle)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--border-strong)]"
+                            />
+                            {rawJsonError && (
+                              <div className="flex items-center gap-1.5 text-[11px] text-[var(--danger)]">
+                                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                                <span>{rawJsonError}</span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="flex items-start gap-2 rounded-xl bg-[var(--surface-card)] px-3.5 py-2.5 text-xs text-[var(--fg-muted)]">
+                        <Code2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--amber-fg)]" />
+                        <div className="leading-relaxed">
+                          <strong className="text-[var(--fg)]">
+                            {t('该模型暂未特调适配', 'Custom / Unadapted Model')}
+                          </strong>
+                          {' —— '}
+                          {t(
+                            '可留空直接按服务端默认参数请求，或在下方大框中手写原始请求 JSON 字段（将原样合并进请求体），也可等待后续专门适配。',
+                            'Leave empty to use server defaults, or enter raw JSON request fields below (merged directly into the request body).',
+                          )}
+                        </div>
+                      </div>
+
+                      <textarea
+                        rows={6}
+                        value={inspectedParams.extraOptions ?? ''}
+                        onChange={(e) =>
+                          patchModelParams(inspectedTarget, { extraOptions: e.target.value })
+                        }
+                        placeholder={'{\n  "size": "1024x1024",\n  "n": 1\n}'}
+                        className="w-full resize-y rounded-xl bg-[var(--surface-card)] p-3.5 font-mono text-xs leading-relaxed text-[var(--fg)] placeholder:text-[var(--fg-subtle)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--border-strong)]"
+                      />
+
+                      {rawJsonError && (
+                        <div className="flex items-center gap-1.5 text-[11px] text-[var(--danger)]">
+                          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                          <span>{rawJsonError}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 收起态底栏：每个模型自带独立规格摘要胶囊，支持按住左右拖动实时自动排序 */}
+        <div className="flex items-center justify-between gap-3">
+          <div
+            ref={capsuleStripRef}
+            onClickCapture={(e) => {
+              if (justDraggedRef.current) {
+                e.stopPropagation()
+                e.preventDefault()
+              }
+            }}
+            onWheel={(e) => {
+              const strip = capsuleStripRef.current
+              if (!strip) return
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && strip.scrollWidth > strip.clientWidth) {
+                strip.scrollLeft += e.deltaY
+              }
+            }}
+            className="relative flex flex-1 min-w-0 items-center gap-1.5 overflow-x-auto py-0.5 select-none"
+          >
+            {allModelChoices.length === 0 ? (
+              <button
+                type="button"
+                onClick={onOpenProviders}
+                className="flex items-center gap-1.5 rounded-xl bg-[var(--primary)] px-3.5 py-1.5 text-xs font-medium text-[var(--primary-fg)] hover:opacity-90 cursor-pointer"
+              >
+                <Sliders className="h-3.5 w-3.5" />
+                {t('先配置接口通道与模型', 'Configure API Channels & Models')}
+              </button>
+            ) : (
+              allModelChoices.map((choice) => {
+                const target = { providerId: choice.providerId, model: choice.model }
+                const active = selectedTargets.some(
+                  (tgt) => tgt.providerId === choice.providerId && tgt.model === choice.model,
+                )
+                const provider = providers.find((p) => p.id === choice.providerId) || null
+                const schema = getModelParamSchema(provider, choice.model)
+                void modelParamsByTarget
+                void locale
+                const p = getEffectiveModelParams(target)
+                const summary = summarizeModelParams(schema, p)
+                const isOpen = editingTargetKey === choice.key
+                const isDraggingThis = dragState?.mode === 'bar' && dragState.key === choice.key
+
+                return (
+                  <div
+                    key={choice.key}
+                    ref={(node) => {
+                      if (node) capsuleRefs.current.set(choice.key, node)
+                      else capsuleRefs.current.delete(choice.key)
+                    }}
+                    onPointerDown={(e) => startModelPointerDrag(choice.key, 'bar', e)}
+                    className={`group/cap inline-flex shrink-0 items-center overflow-hidden rounded-xl transition-colors duration-150 ${
+                      active
+                        ? 'bg-[var(--primary)] text-[var(--primary-fg)] shadow-2xs'
+                        : 'bg-[var(--surface-note)] text-[var(--fg-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]'
+                    } ${
+                      isDraggingThis
+                        ? 'relative z-30 shadow-[var(--shadow-pop)] ring-1 ring-[var(--border-strong)] cursor-grabbing'
+                        : allModelChoices.length > 1
+                          ? 'cursor-grab'
+                          : ''
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      title={
+                        allModelChoices.length > 1
+                          ? t(
+                              `${choice.displayName} (${choice.model}) · ${active ? '点击取消选择' : '点击勾选出图'} · 按住左右拖动排序 (${choice.providerName})`,
+                              `${choice.displayName} (${choice.model}) · ${active ? 'Click to unselect' : 'Click to select'} · Hold & drag to reorder (${choice.providerName})`,
+                            )
+                          : t(
+                              `${choice.displayName} (${choice.model}) · ${active ? '点击取消选择' : '点击勾选出图'}`,
+                              `${choice.displayName} (${choice.model}) · ${active ? 'Click to unselect' : 'Click to select'}`,
+                            )
+                      }
+                      onClick={() => toggleModelTarget(target)}
+                      className={`flex items-center gap-1.5 pl-2 pr-2.5 py-1.5 text-xs font-medium ${
+                        isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
+                      }`}
+                    >
+                      {allModelChoices.length > 1 && (
+                        <GripVertical
+                          className={`h-3 w-3 shrink-0 transition-opacity ${
+                            isDraggingThis
+                              ? 'opacity-90'
+                              : 'opacity-35 group-hover/cap:opacity-75'
+                          }`}
+                        />
+                      )}
+                      {active && <Check className="h-3 w-3 shrink-0 opacity-85" />}
+                      {hasMultiProviders && (
+                        <span
+                          className={`max-w-[72px] truncate rounded px-1 py-0.2 text-[10px] font-normal ${
+                            active
+                              ? 'bg-current/14 opacity-90'
+                              : 'bg-[var(--surface-card)] text-[var(--fg-subtle)]'
+                          }`}
+                        >
+                          {choice.providerName}
+                        </span>
+                      )}
+                      <span className="max-w-[140px] truncate">{choice.displayName}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      title={t(
+                        `点击调整 ${choice.displayName} (${choice.model}) 的参数 · 按住可拖动排序`,
+                        `Configure ${choice.displayName} (${choice.model}) · Hold & drag to reorder`,
+                      )}
+                      onClick={() => openPopoverFor(choice.key)}
+                      className={`flex items-center gap-1 border-l px-2 py-1.5 text-[11px] tabular-nums transition-colors ${
+                        isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
+                      } ${
+                        active
+                          ? 'border-current/15 opacity-85 hover:opacity-100'
+                          : 'border-[var(--border)] text-[var(--fg-subtle)] hover:text-[var(--fg)]'
+                      } ${isOpen ? 'underline' : ''}`}
+                    >
+                      <span>{summary}</span>
+                      <ChevronUp
+                        className={`h-3 w-3 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                          isOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
+                )
+              })
+            )}
+          </div>
+
+          {allModelChoices.length > 0 && (
+            <div className="flex shrink-0 items-center gap-1.5">
+              {selectedTargets.length > 0 && (
+                <button
+                  type="button"
+                  onClick={clearSelectedTargets}
+                  className="rounded-xl px-2.5 py-1.5 text-xs text-[var(--fg-subtle)] transition hover:bg-[var(--surface-2)] hover:text-[var(--fg)] cursor-pointer"
+                >
+                  {t('置空', 'Clear')}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => openPopoverFor()}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                  editingTargetKey
+                    ? 'bg-[var(--surface-2)] text-[var(--fg)]'
+                    : 'bg-[var(--surface-note)] text-[var(--fg-muted)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>
+                  {editingTargetKey
+                    ? t('收起参数', 'Close Params')
+                    : t('模型参数', 'Parameters')}
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}

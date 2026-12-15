@@ -1,0 +1,48 @@
+# Open-source raw files: serve TypeScript/Markdown/config as UTF-8 plain text (avoids .ts video/mp2t download)
+/*.ts
+  Content-Type: text/plain; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/*.tsx
+  Content-Type: text/plain; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/src/*.css
+  Content-Type: text/plain; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/*.md
+  Content-Type: text/plain; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/*.toml
+  Content-Type: text/plain; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/LICENSE
+  Content-Type: text/plain; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/tree.txt
+  Content-Type: text/plain; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/tree.json
+  Content-Type: application/json; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/src/tree.json
+  Content-Type: application/json; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/package.json
+  Content-Type: application/json; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/tsconfig.json
+  Content-Type: application/json; charset=utf-8
+  Access-Control-Allow-Origin: *
+
+/assets/*.map
+  Content-Type: application/json; charset=utf-8
+  Access-Control-Allow-Origin: *

@@ -1,0 +1,3 @@
+# Open-source studio — source tree is intentionally public at /tree.html, /tree.json, /tree.txt, /src/, /docs/
+User-agent: *
+Allow: /
