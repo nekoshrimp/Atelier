@@ -12,6 +12,8 @@ interface OpenSourceFileEntry {
   size: number
 }
 
+const GITHUB_REPO_URL = 'https://github.com/nekoshrimp/Atelier'
+
 const PUBLIC_ROOT_FILES = [
   'README.md',
   'LICENSE',
@@ -95,6 +97,7 @@ a:hover{text-decoration:underline}
 <a href="/tree.html">Full Tree</a>
 <a href="/tree.json">tree.json</a>
 <a href="/tree.txt">tree.txt</a>
+<a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
 </nav>
 </header>
 <ul>
@@ -153,6 +156,7 @@ a:hover{text-decoration:underline}
 <a href="/docs/">/docs/</a>
 <a href="/tree.json">tree.json</a>
 <a href="/tree.txt">tree.txt</a>
+<a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
 </nav>
 </header>
 <input id="q" type="search" placeholder="Filter file path (e.g. protocols/families, Lightbox, minimax)..." autocomplete="off" />
@@ -246,6 +250,7 @@ function openSourceTreePlugin(): Plugin {
 
       const manifest = {
         name: 'atelier',
+        repository: GITHUB_REPO_URL,
         openSource: true,
         sourceMaps: true,
         generatedAt,
@@ -267,6 +272,7 @@ function openSourceTreePlugin(): Plugin {
 
       const treeTxt = [
         `# Atelier Open Source File Tree (${collected.length} files)`,
+        `# Repository: ${GITHUB_REPO_URL}`,
         `# Generated: ${generatedAt}`,
         `# Browse: /tree.html | /src/ | /docs/ | /tree.json`,
         '',
