@@ -6,7 +6,7 @@
 
 纯本地运行的多模态 AI 生图工作台。所有 API Key 与图片数据仅保存在本地浏览器，请求由浏览器直连配置的接口地址，不经过任何中间服务器；打开网页填入 Key 即可使用，也可纯静态托管至 Cloudflare Pages、GitHub Pages 或 Vercel。
 
-在线体验：<https://image.nekoapis.com>（不是中转站！和中转站一点关系都没有）
+在线体验：<https://image.nekoapis.com>（不是中转站！和中转站一点关系都没有！）
 
 ## 功能特性
 
