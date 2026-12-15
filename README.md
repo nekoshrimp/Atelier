@@ -6,7 +6,7 @@
 
 纯本地运行的多模态 AI 生图工作台。所有 API Key 与图片数据仅保存在本地浏览器，请求由浏览器直连配置的接口地址，不经过任何中间服务器；打开网页填入 Key 即可使用，也可纯静态托管至 Cloudflare Pages、GitHub Pages 或 Vercel。
 
-在线体验：<https://image.nekoapis.com>（不是中转站！和中转站一点关系都没有！）
+在线体验：<https://image.nekoapis.com>（不是中转站！和中转站一点关系都没有！本站除开启 CF Web 分析外其余全部在本地运行）
 
 ## 功能特性
 
@@ -14,10 +14,7 @@
 - **独立会话工作区**：左侧每个会话拥有独立的参考图、成品、收藏与对比队列，内置 SHA-256 去重；会话、参考图与模型顺序均支持按住拖拽排序。
 - **右侧对比台**：将成品或参考图拖入右侧即可进行 A/B 滑块卷帘、同框切换或并排审图，点击画面直达全屏大图，向最右侧拖出即可移除。
 - **逐模型专属参数适配**：OpenAI GPT Image 2.6（SVG / GIF 动图 / `markup` 涂鸦 / 复杂度）、Google Nano Banana 3（8K / 透明底 / 超分 / SVG 分层 / 图层拆解 / 联网检索）、火山方舟 Seedream 5.5（图层拆解 + 内置 OCR）、阿里百炼千问 & 万相、xAI Grok Imagine 2.0、BFL FLUX 3.1 / 2、Recraft V4.1、微软 MAI-Image、MiniMax H3，以及 OpenRouter / fal.ai / Replicate 等均按官方接口独立提供参数面板与前置校验；未收录模型支持直接填写原始 JSON。
-- **纯本地存储与备份**：
-  - 本站仅开启 CF Web 分析，其余 100% 本地。
-  - API Key 仅保存在本地浏览器 `localStorage`，原图与缩略图保存在浏览器 `IndexedDB`，支持一键清空本地所有密钥或导出自动剥离密钥的 `.zip` 整库备份包。
-  - 支持中 / EN 双语及亮暗主题（黑曜石暗色 / 暖纸亮色）。
+- **纯本地存储与备份**：API Key 仅保存在本地浏览器 `localStorage`，原图与缩略图保存在浏览器 `IndexedDB`，支持一键清空本地所有密钥或导出自动剥离密钥的 `.zip` 整库备份包；支持中 / EN 双语及亮暗主题（黑曜石暗色 / 暖纸亮色）。
 
 ## 渠道与浏览器直连（CORS）速查
 
@@ -66,7 +63,7 @@ npx wrangler pages deploy dist --project-name image --branch main
 
 A pure-local multimodal AI image generation and comparison studio. All API keys and image assets stay strictly in your local browser, and requests connect directly from your browser to your configured API endpoints without passing through any intermediate server. Open the page and enter your key to start, or deploy it as a static site on Cloudflare Pages, GitHub Pages, or Vercel.
 
-Live Demo: <https://image.nekoapis.com> (NOT an API relay! Nothing to do with any API proxy or reseller service!)
+Live Demo: <https://image.nekoapis.com> (NOT an API relay! Nothing to do with any API proxy or reseller service! Aside from Cloudflare Web Analytics, everything on this site runs locally)
 
 ## Features
 
@@ -74,10 +71,7 @@ Live Demo: <https://image.nekoapis.com> (NOT an API relay! Nothing to do with an
 - **Isolated Session Workspaces**: Each session in the left sidebar maintains its own reference images, generated outputs, favorites, and comparison queue with built-in SHA-256 deduplication. Sessions, reference images, and selected models all support press-and-drag reordering.
 - **Side-by-Side Comparison Stage**: Drag any generated or reference image into the right stage for A/B split-curtain, overlay toggle, or side-by-side inspection. Click any image to open the full-screen lightbox; drag off the right edge to remove.
 - **Per-Model Native Parameter Controls**: Dedicated parameter panels and pre-flight validations aligned with official endpoints for OpenAI GPT Image 2.6 (SVG / animated GIF / `markup` sketch / complexity), Google Nano Banana 3 (8K / transparent background / upscale / layered SVG / layer decomposition / web grounding), Volcengine Seedream 5.5 (layer decomposition + built-in OCR), Alibaba DashScope Qwen & Wan, xAI Grok Imagine 2.0, BFL FLUX 3.1 / 2, Recraft V4.1, Microsoft MAI-Image, MiniMax H3, as well as OpenRouter, fal.ai, and Replicate — plus raw JSON input for unlisted models.
-- **Local-Only Storage & Backup**:
-  - The hosted demo enables Cloudflare Web Analytics only; everything else runs 100% locally.
-  - API keys are stored exclusively in browser `localStorage`, while originals and thumbnails are stored in `IndexedDB`. Supports one-click local key wipe and `.zip` full-library backup exports with API keys automatically stripped.
-  - Built-in `中文 / EN` bilingual UI and dark / warm-paper light themes.
+- **Local-Only Storage & Backup**: API keys are stored exclusively in browser `localStorage`, while originals and thumbnails are stored in `IndexedDB`. Supports one-click local key wipe, `.zip` full-library backup exports with API keys automatically stripped, `中文 / EN` bilingual UI, and dark / warm-paper light themes.
 
 ## Channels & Browser Direct Connection (CORS)
 
