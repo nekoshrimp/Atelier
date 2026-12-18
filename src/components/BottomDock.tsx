@@ -23,6 +23,7 @@ import { useI18n } from '@/lib/useI18n'
 import { AssetImg } from './AssetImg'
 import { ModelAliasInput } from './ModelAliasInput'
 import { SlidingPills } from './SlidingPills'
+import { SmoothWidth } from './SmoothWidth'
 import {
   extractImageFilesFromTransfer,
   hasCompareDrag,
@@ -162,6 +163,7 @@ export function BottomDock({
 
   const drawerPanelRef = useRef<HTMLDivElement>(null)
   const drawerModelListRef = useRef<HTMLDivElement>(null)
+  const drawerChipIndicatorRef = useRef<HTMLSpanElement>(null)
   const drawerModelChipRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const bottomBarRef = useRef<HTMLDivElement>(null)
   const capsuleStripRef = useRef<HTMLDivElement>(null)
@@ -535,6 +537,40 @@ export function BottomDock({
     ro.observe(el)
     return () => ro.disconnect()
   }, [syncDrawerChipRect])
+
+  // 抽屉内切换渠道触发胶囊水平宽度 SmoothWidth 伸缩时，用 rAF 逐帧同步高亮框坐标与宽度，120fps 像素严丝合缝
+  useEffect(() => {
+    if (!drawerOpen || dragState !== null) return
+    const indicator = drawerChipIndicatorRef.current
+    if (!indicator) return
+    const startedAt = performance.now()
+    let rafId = 0
+    const tick = (now: number) => {
+      const chip = drawerModelChipRefs.current.get(inspectedDrawerRenderKeyRef.current)
+      if (chip && chip.offsetWidth > 0 && drawerChipIndicatorRef.current) {
+        const ind = drawerChipIndicatorRef.current
+        ind.style.transition = 'none'
+        ind.style.width = `${chip.offsetWidth}px`
+        ind.style.height = `${chip.offsetHeight}px`
+        ind.style.transform = `translate3d(${chip.offsetLeft}px, ${chip.offsetTop}px, 0)`
+      }
+      if (now - startedAt < 280) {
+        rafId = requestAnimationFrame(tick)
+      } else {
+        if (drawerChipIndicatorRef.current) {
+          drawerChipIndicatorRef.current.style.transition = ''
+        }
+        syncDrawerChipRect(false)
+      }
+    }
+    rafId = requestAnimationFrame(tick)
+    return () => {
+      cancelAnimationFrame(rafId)
+      if (drawerChipIndicatorRef.current) {
+        drawerChipIndicatorRef.current.style.transition = ''
+      }
+    }
+  }, [preferredChannelByGroup, drawerOpen, dragState, syncDrawerChipRect])
 
   const inspectedTarget: ModelTarget | null = useMemo(
     () =>
@@ -2126,7 +2162,7 @@ export function BottomDock({
                     </span>
                     <SlidingPills
                       variant="track"
-                      animateChanges={allowInnerPillSlide}
+                      animateChanges={drawerOpen}
                       value={drawerChannelFilter}
                       onChange={handleChannelFilterChange}
                       options={[
@@ -2209,6 +2245,7 @@ export function BottomDock({
                 className="relative isolate mb-4 flex flex-wrap items-center gap-1.5 select-none"
               >
                 <span
+                  ref={drawerChipIndicatorRef}
                   aria-hidden="true"
                   className="pointer-events-none absolute top-0 left-0 z-0 rounded-xl bg-[var(--surface-2)] ring-1.5 ring-[var(--primary)]"
                   style={{
@@ -2305,10 +2342,17 @@ export function BottomDock({
                                 : 'bg-[var(--surface-card)] text-[var(--fg-muted)] ring-1 ring-[var(--border)] hover:ring-[var(--border-strong)] hover:text-[var(--fg)]'
                             }`}
                           >
-                            <span className="max-w-[78px] truncate">{choice.providerName}</span>
-                            {extraCheckedCount > 0 && (
-                              <span className="tabular-nums opacity-75">+{extraCheckedCount}</span>
-                            )}
+                            <SmoothWidth
+                              watchKey={`${choice.providerName}|${extraCheckedCount}`}
+                              disabled={dragState !== null || !drawerOpen}
+                            >
+                              <span className="max-w-[78px] truncate">{choice.providerName}</span>
+                              {extraCheckedCount > 0 && (
+                                <span className="ml-1 tabular-nums opacity-75">
+                                  +{extraCheckedCount}
+                                </span>
+                              )}
+                            </SmoothWidth>
                             <ChevronsUpDown className="h-2.5 w-2.5 shrink-0 opacity-70" />
                           </button>
                           <button
@@ -2388,7 +2432,12 @@ export function BottomDock({
                                 : 'bg-[var(--surface-card)] text-[var(--fg-muted)] ring-1 ring-[var(--border)] hover:ring-[var(--border-strong)] hover:text-[var(--fg)]'
                             }`}
                           >
-                            <span>{inspectedChoice.providerName}</span>
+                            <SmoothWidth
+                              watchKey={inspectedChoice.providerName}
+                              disabled={!drawerOpen}
+                            >
+                              <span>{inspectedChoice.providerName}</span>
+                            </SmoothWidth>
                             <ChevronsUpDown className="h-2.5 w-2.5 shrink-0 opacity-70" />
                           </button>
                         ) : (
@@ -2868,7 +2917,7 @@ export function BottomDock({
                             type="button"
                             title={toggleTitle}
                             onClick={() => handleToggleChoiceWithGroupPref(choice)}
-                            className={`flex items-center gap-1.5 pl-2 pr-1.5 py-1.5 text-xs font-medium ${
+                            className={`flex items-center pl-2 pr-1.5 py-1.5 text-xs font-medium ${
                               isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
                             }`}
                           >
@@ -2881,7 +2930,19 @@ export function BottomDock({
                                 }`}
                               />
                             )}
-                            {active && <Check className="h-3 w-3 shrink-0 opacity-85" />}
+                            <SmoothWidth
+                              watchKey={active ? '1' : '0'}
+                              disabled={dragState !== null}
+                              durationMs={200}
+                            >
+                              {active ? (
+                                <Check
+                                  className={`${
+                                    groupedModelItems.length > 1 ? 'ml-1.5' : ''
+                                  } h-3 w-3 shrink-0 opacity-85`}
+                                />
+                              ) : null}
+                            </SmoothWidth>
                           </button>
                         )}
                         <button
@@ -2909,10 +2970,17 @@ export function BottomDock({
                                 : 'bg-[var(--surface-card)] text-[var(--fg-muted)] ring-1 ring-[var(--border)] hover:ring-[var(--border-strong)] hover:text-[var(--fg)]'
                           }`}
                         >
-                          <span className="max-w-[72px] truncate">{choice.providerName}</span>
-                          {extraCheckedCount > 0 && (
-                            <span className="tabular-nums opacity-80">+{extraCheckedCount}</span>
-                          )}
+                          <SmoothWidth
+                            watchKey={`${choice.providerName}|${extraCheckedCount}`}
+                            disabled={dragState !== null}
+                          >
+                            <span className="max-w-[72px] truncate">{choice.providerName}</span>
+                            {extraCheckedCount > 0 && (
+                              <span className="ml-0.5 tabular-nums opacity-80">
+                                +{extraCheckedCount}
+                              </span>
+                            )}
+                          </SmoothWidth>
                           <ChevronsUpDown className="h-2.5 w-2.5 shrink-0 opacity-75" />
                         </button>
                         <button
@@ -2931,23 +2999,29 @@ export function BottomDock({
                         type="button"
                         title={toggleTitle}
                         onClick={() => handleToggleChoiceWithGroupPref(choice)}
-                        className={`flex items-center gap-1.5 pl-2 pr-2.5 py-1.5 text-xs font-medium ${
+                        className={`flex items-center pl-2 pr-2.5 py-1.5 text-xs font-medium ${
                           isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
                         }`}
                       >
                         {groupedModelItems.length > 1 && (
                           <GripVertical
-                            className={`h-3 w-3 shrink-0 transition-opacity ${
+                            className={`mr-1.5 h-3 w-3 shrink-0 transition-opacity ${
                               isDraggingThis
                                 ? 'opacity-90'
                                 : 'opacity-35 group-hover/cap:opacity-75'
                             }`}
                           />
                         )}
-                        {active && <Check className="h-3 w-3 shrink-0 opacity-85" />}
+                        <SmoothWidth
+                          watchKey={active ? '1' : '0'}
+                          disabled={dragState !== null}
+                          durationMs={200}
+                        >
+                          {active ? <Check className="mr-1.5 h-3 w-3 shrink-0 opacity-85" /> : null}
+                        </SmoothWidth>
                         {hasMultiProviders && (
                           <span
-                            className={`max-w-[72px] truncate rounded px-1 py-0.2 text-[10px] font-normal ${
+                            className={`mr-1.5 max-w-[72px] truncate rounded px-1 py-0.2 text-[10px] font-normal ${
                               active
                                 ? 'bg-current/14 opacity-90'
                                 : 'bg-[var(--surface-card)] text-[var(--fg-subtle)]'
@@ -2975,7 +3049,9 @@ export function BottomDock({
                           : 'border-[var(--border)] text-[var(--fg-subtle)] hover:text-[var(--fg)]'
                       } ${isOpen ? 'underline' : ''}`}
                     >
-                      <span>{summary}</span>
+                      <SmoothWidth watchKey={summary} disabled={dragState !== null}>
+                        <span>{summary}</span>
+                      </SmoothWidth>
                       <ChevronUp
                         className={`h-3 w-3 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                           isOpen ? 'rotate-180' : ''
