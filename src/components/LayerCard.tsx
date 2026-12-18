@@ -21,6 +21,7 @@ import {
 import { useStudioStore } from '@/store/useStudioStore'
 import { useI18n } from '@/lib/useI18n'
 import { AssetImg } from './AssetImg'
+import { AutoExpandPromptTextarea } from './AutoExpandPromptTextarea'
 import { RefImageStrip } from './RefImageStrip'
 import {
   extractImageFilesFromTransfer,
@@ -975,7 +976,7 @@ export function LayerCard({
           removeTitle={t('移除此参考图', 'Remove reference image')}
         />
 
-        <textarea
+        <AutoExpandPromptTextarea
           value={editPrompt}
           onChange={(e) => setEditPrompt(e.target.value)}
           onFocus={onFocusLayer}
@@ -985,7 +986,7 @@ export function LayerCard({
               void handleSubmit()
             }
           }}
-          rows={Math.min(6, Math.max(2, editPrompt.split('\n').length))}
+          collapsedLines={2}
           placeholder={t(
             '直接在此微调提示词，Ctrl+Enter 自动在下方生成新的一层…',
             'Refine prompt here; press Ctrl+Enter to branch a new layer below…',

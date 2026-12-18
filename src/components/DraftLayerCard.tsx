@@ -4,6 +4,7 @@ import { useStudioStore, type DraftLayerState } from '@/store/useStudioStore'
 import { useI18n } from '@/lib/useI18n'
 import { supportsPromptlessTask } from '@/protocols'
 import { resolveTargetDisplayName } from '@/lib/modelNames'
+import { AutoExpandPromptTextarea } from './AutoExpandPromptTextarea'
 import { RefImageStrip } from './RefImageStrip'
 import {
   extractImageFilesFromTransfer,
@@ -265,8 +266,8 @@ export function DraftLayerCard({
           removeTitle={t('移除参考图', 'Remove reference image')}
         />
 
-        <textarea
-          ref={textareaRef}
+        <AutoExpandPromptTextarea
+          textareaRef={textareaRef}
           value={draft.prompt}
           onChange={(e) => patchDraft(activeSessionId, { prompt: e.target.value })}
           onFocus={onFocusDraft}
@@ -276,7 +277,7 @@ export function DraftLayerCard({
               void handleSubmit()
             }
           }}
-          rows={3}
+          collapsedLines={3}
           placeholder={t(
             '写下你的画面构想…（可把上方任意层拖到这里继续迭代，或粘贴/点选下方参考图，Ctrl+Enter 生成）',
             'Describe your image… (Drag any layer here to iterate, paste/pick reference images below, Ctrl+Enter to generate)',
