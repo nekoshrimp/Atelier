@@ -146,6 +146,79 @@ export function downloadBlob(blob: Blob, baseName: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+export interface LayerRefCommand {
+  seq: number
+  targetLayerId: string
+  assetId: string
+  action: 'add' | 'revert'
+  targetSeq?: number
+}
+
+/**
+ * 将素材点选 / 粘贴 / 双击撤回指令按 targetLayerId 入队：
+ * - 指令严格绑定触发瞬间对应的目标层，绝不向其他层或新焦点层重放；
+ * - 若对应 add 仍在队内尚未被消费，紧随其后的 revert 直接原地抵消，避免闪烁。
+ */
+export function enqueueLayerRefCommand(
+  queue: readonly LayerRefCommand[],
+  command: LayerRefCommand,
+): LayerRefCommand[] {
+  if (command.action === 'revert' && command.targetSeq !== undefined) {
+    const pendingIdx = queue.findIndex(
+      (item) =>
+        item.action === 'add' &&
+        item.targetLayerId === command.targetLayerId &&
+        item.assetId === command.assetId &&
+        item.seq === command.targetSeq,
+    )
+    if (pendingIdx !== -1) {
+      return [...queue.slice(0, pendingIdx), ...queue.slice(pendingIdx + 1)]
+    }
+  }
+  return [...queue, command]
+}
+
+/**
+ * 目标层消费完毕后立刻从队列移除，防止任何二次聚焦或重新挂载重复触发。
+ */
+export function consumeLayerRefCommands(
+  queue: readonly LayerRefCommand[],
+  consumedSeqs: readonly number[],
+): LayerRefCommand[] {
+  if (!queue.length || !consumedSeqs.length) return queue as LayerRefCommand[]
+  const consumed = new Set(consumedSeqs)
+  let changed = false
+  const next: LayerRefCommand[] = []
+  for (const item of queue) {
+    if (consumed.has(item.seq)) {
+      changed = true
+    } else {
+      next.push(item)
+    }
+  }
+  return changed ? next : (queue as LayerRefCommand[])
+}
+
+/**
+ * 切换会话或删除层时，自动丢弃目标层已不存在的未消费指令。
+ */
+export function pruneLayerRefCommands(
+  queue: readonly LayerRefCommand[],
+  validLayerIds: ReadonlySet<string>,
+): LayerRefCommand[] {
+  if (!queue.length) return queue as LayerRefCommand[]
+  let changed = false
+  const next: LayerRefCommand[] = []
+  for (const item of queue) {
+    if (validLayerIds.has(item.targetLayerId)) {
+      next.push(item)
+    } else {
+      changed = true
+    }
+  }
+  return changed ? next : (queue as LayerRefCommand[])
+}
+
 export function formatElapsed(ms?: number): string {
   if (ms == null || !Number.isFinite(ms)) return ''
   const sec = ms / 1000

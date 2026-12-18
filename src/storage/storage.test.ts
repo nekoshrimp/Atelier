@@ -34,7 +34,11 @@ import { computeBlobSha256 } from './imageMeta'
 import {
   canDeleteSingleOutputAsset,
   collectDeletableOutputs,
+  consumeLayerRefCommands,
   deriveSessionLayers,
+  enqueueLayerRefCommand,
+  pruneLayerRefCommands,
+  type LayerRefCommand,
 } from '@/lib/layers'
 import { formatAutoModelShortName, formatCompareItemLabel, resolveModelDisplayName } from '@/lib/modelNames'
 import {
@@ -1038,5 +1042,113 @@ describe('clean atelier-studio v1 storage, layer model, and backup engine', () =
     expect(fallbackRes.ok).toBe(true)
     expect(useStudioStore.getState().appliedParamNotice?.runId).toBe('gen_deleted_provider')
     expect(useStudioStore.getState().getEffectiveModelParams(orTarget).ratio).toBe('4:3')
+  })
+
+  it('scopes incoming layer reference commands strictly to targetLayerId without replaying onto newly focused or branched layers', async () => {
+    // 复现路径：#08 聚焦时点选第 3 张参考图 -> 消费完毕 -> 删掉第 3 张生成 #09（2 张图）-> 点击聚焦 #09 / #10 不应再冒出 #08 的第 3 张图
+    let queue: LayerRefCommand[] = []
+    queue = enqueueLayerRefCommand(queue, {
+      seq: 1,
+      targetLayerId: 'layer_8',
+      assetId: 'ref_3',
+      action: 'add',
+    })
+    // 队列仅路由给 layer_8，layer_9 永远看不到
+    expect(queue.filter((c) => c.targetLayerId === 'layer_8')).toHaveLength(1)
+    expect(queue.filter((c) => c.targetLayerId === 'layer_9')).toHaveLength(0)
+
+    // layer_8 消费后立刻清空，防止任何后续聚焦重放
+    queue = consumeLayerRefCommands(queue, [1])
+    expect(queue).toEqual([])
+
+    // 连续粘贴两张参考图时，按顺序完整入队，不会互相覆盖
+    queue = enqueueLayerRefCommand(queue, {
+      seq: 2,
+      targetLayerId: 'layer_9',
+      assetId: 'ref_a',
+      action: 'add',
+    })
+    queue = enqueueLayerRefCommand(queue, {
+      seq: 3,
+      targetLayerId: 'layer_9',
+      assetId: 'ref_b',
+      action: 'add',
+    })
+    expect(queue.map((c) => c.assetId)).toEqual(['ref_a', 'ref_b'])
+
+    // 双击全屏触发 revert：若对应的 add 还在队内尚未消费，直接原地抵消
+    queue = enqueueLayerRefCommand(queue, {
+      seq: 4,
+      targetLayerId: 'layer_9',
+      assetId: 'ref_b',
+      action: 'revert',
+      targetSeq: 3,
+    })
+    expect(queue.map((c) => ({ seq: c.seq, assetId: c.assetId }))).toEqual([
+      { seq: 2, assetId: 'ref_a' },
+    ])
+
+    // 已消费的 add 收到 revert 时，精准路由回原 targetLayerId
+    queue = consumeLayerRefCommands(queue, [2])
+    queue = enqueueLayerRefCommand(queue, {
+      seq: 5,
+      targetLayerId: 'layer_9',
+      assetId: 'ref_a',
+      action: 'revert',
+      targetSeq: 2,
+    })
+    expect(queue).toEqual([
+      {
+        seq: 5,
+        targetLayerId: 'layer_9',
+        assetId: 'ref_a',
+        action: 'revert',
+        targetSeq: 2,
+      },
+    ])
+
+    // 切换会话或删除层时，prune 自动清理失效目标指令；有效时保持引用不变
+    const kept = pruneLayerRefCommands(queue, new Set(['layer_9', 'layer_10']))
+    expect(kept).toBe(queue)
+    expect(pruneLayerRefCommands(queue, new Set(['layer_10']))).toEqual([])
+
+    // 端到端校验空层裂变：#08(3张) -> 删掉第3张生成 #09(2张) -> 改词生成 #10(严格沿用 #09 的 2 张)
+    await useStudioStore.getState().init()
+    const sessionId = useStudioStore.getState().activeSessionId
+    useStudioStore.getState().setSelectedTargets([])
+
+    const r1 = await useStudioStore.getState().generateInLayer({
+      sessionId,
+      prompt: 'initial 3 refs',
+      refImageIds: ['ref_1', 'ref_2', 'ref_3'],
+    })
+    expect(r1.ok).toBe(true)
+
+    const r2 = await useStudioStore.getState().generateInLayer({
+      sessionId,
+      prompt: 'removed 3rd ref',
+      rootPrompt: 'initial 3 refs',
+      refImageIds: ['ref_1', 'ref_2'],
+    })
+    expect(r2.ok).toBe(true)
+
+    const r3 = await useStudioStore.getState().generateInLayer({
+      sessionId,
+      prompt: 'edited prompt on 2-ref layer',
+      rootPrompt: 'initial 3 refs',
+      refImageIds: ['ref_1', 'ref_2'],
+    })
+    expect(r3.ok).toBe(true)
+
+    const derived = deriveSessionLayers(
+      useStudioStore.getState().layers,
+      useStudioStore.getState().generations,
+      sessionId,
+    )
+    expect(derived.map((l) => l.refImageIds)).toEqual([
+      ['ref_1', 'ref_2', 'ref_3'],
+      ['ref_1', 'ref_2'],
+      ['ref_1', 'ref_2'],
+    ])
   })
 })

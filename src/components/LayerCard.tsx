@@ -36,7 +36,7 @@ import {
   subscribePointerAssetDrop,
   subscribePointerAssetHover,
 } from '@/lib/pointerAssetDrag'
-import { downloadBlob, formatElapsed } from '@/lib/layers'
+import { downloadBlob, formatElapsed, type LayerRefCommand } from '@/lib/layers'
 import { resolveModelDisplayName } from '@/lib/modelNames'
 import { supportsPromptlessTask } from '@/protocols'
 import { getAssetBlob } from '@/storage/assets'
@@ -55,12 +55,8 @@ interface LayerCardProps {
   layer: LayerGroup
   isFocused: boolean
   isFlashed: boolean
-  incomingRefAssetId: {
-    assetId: string
-    seq: number
-    action?: 'add' | 'revert'
-    targetSeq?: number
-  } | null
+  incomingRefCommands: LayerRefCommand[]
+  onConsumeIncomingRefCommands: (seqs: number[]) => void
   onFocusLayer: () => void
   onOpenMarkup: (
     baseAssetId: string,
@@ -77,7 +73,8 @@ export function LayerCard({
   layer,
   isFocused,
   isFlashed,
-  incomingRefAssetId,
+  incomingRefCommands,
+  onConsumeIncomingRefCommands,
   onFocusLayer,
   onOpenMarkup,
   onPreview,
@@ -119,9 +116,15 @@ export function LayerCard({
   const [expandedRevisedId, setExpandedRevisedId] = useState<string | null>(null)
   /** 默认中等尺寸（一排），点击图片中间切换展开 / 缩回一排 */
   const [expandedAssetIds, setExpandedAssetIds] = useState<Record<string, boolean>>({})
-  const lastHandledSeq = useRef(0)
+  const handledIncomingSeqsRef = useRef<Set<number>>(new Set())
+  const editEpochRef = useRef(0)
+  const appendChainRef = useRef<Promise<void>>(Promise.resolve())
   const editRefsRef = useRef<string[]>(layer.refImageIds)
-  editRefsRef.current = editRefs
+
+  const commitEditRefs = (next: string[]) => {
+    editRefsRef.current = next
+    setEditRefs(next)
+  }
 
   const assetMetaMap = useMemo(() => {
     const m = new Map<string, { favorite: boolean; mime: string }>()
@@ -142,7 +145,9 @@ export function LayerCard({
     editPrompt.trim() !== layer.rootPrompt.trim()
 
   useEffect(() => {
+    editEpochRef.current += 1
     setEditPrompt(layer.prompt)
+    editRefsRef.current = layer.refImageIds
     setEditRefs(layer.refImageIds)
     setEditMarkupId(layer.markupAssetId)
   }, [layer.layerId, layer.prompt, origRefsKey, layer.markupAssetId])
@@ -150,50 +155,83 @@ export function LayerCard({
   const revertedIncomingSeqsRef = useRef<Set<number>>(new Set())
   const addedIncomingSeqsRef = useRef<Map<number, string>>(new Map())
 
-  const appendUniqueRefs = async (candidateIds: string[], trackSeq?: number) => {
-    let working = [...editRefsRef.current]
-    let changed = false
-    for (const cid of candidateIds) {
-      const ok = await canAddRefWithoutDuplicate(working, cid)
-      if (trackSeq !== undefined && revertedIncomingSeqsRef.current.has(trackSeq)) {
-        return
+  const enqueueAppendRefs = (items: Array<{ assetId: string; seq?: number }>) => {
+    if (!items.length) return Promise.resolve()
+    const startEpoch = editEpochRef.current
+    const task = appendChainRef.current.then(async () => {
+      for (const item of items) {
+        if (editEpochRef.current !== startEpoch) return
+        if (item.seq !== undefined && revertedIncomingSeqsRef.current.has(item.seq)) {
+          continue
+        }
+        const ok = await canAddRefWithoutDuplicate(editRefsRef.current, item.assetId)
+        if (editEpochRef.current !== startEpoch) return
+        if (item.seq !== undefined && revertedIncomingSeqsRef.current.has(item.seq)) {
+          continue
+        }
+        if (!ok) continue
+        const latest = editRefsRef.current
+        if (latest.includes(item.assetId)) continue
+        commitEditRefs([...latest, item.assetId])
+        if (item.seq !== undefined) {
+          addedIncomingSeqsRef.current.set(item.seq, item.assetId)
+        }
       }
-      if (ok) {
-        working = [...working, cid]
-        changed = true
-      }
-    }
-    if (trackSeq !== undefined && revertedIncomingSeqsRef.current.has(trackSeq)) {
-      return
-    }
-    if (changed) {
-      editRefsRef.current = working
-      setEditRefs(working)
-      if (trackSeq !== undefined && candidateIds.length === 1) {
-        addedIncomingSeqsRef.current.set(trackSeq, candidateIds[0])
-      }
-    }
+    })
+    appendChainRef.current = task.catch(() => {})
+    return task
   }
 
+  const appendUniqueRefs = (candidateIds: string[], trackSeq?: number) =>
+    enqueueAppendRefs(
+      candidateIds.map((assetId, idx) => ({
+        assetId,
+        seq: idx === 0 && candidateIds.length === 1 ? trackSeq : undefined,
+      })),
+    )
+
   useEffect(() => {
-    if (!isFocused || !incomingRefAssetId) return
-    if (incomingRefAssetId.seq === lastHandledSeq.current) return
-    lastHandledSeq.current = incomingRefAssetId.seq
-    if (incomingRefAssetId.action === 'revert' && incomingRefAssetId.targetSeq !== undefined) {
-      revertedIncomingSeqsRef.current.add(incomingRefAssetId.targetSeq)
-      const addedAsset = addedIncomingSeqsRef.current.get(incomingRefAssetId.targetSeq)
-      if (addedAsset === incomingRefAssetId.assetId) {
-        addedIncomingSeqsRef.current.delete(incomingRefAssetId.targetSeq)
-        const prev = editRefsRef.current
-        const next = prev.filter((id) => id !== addedAsset)
-        editRefsRef.current = next
-        setEditRefs(next)
-        if (prev[0] === addedAsset) setEditMarkupId(null)
-      }
-      return
+    if (!incomingRefCommands.length) return
+    const unseen = incomingRefCommands.filter(
+      (cmd) => cmd.targetLayerId === layer.layerId && !handledIncomingSeqsRef.current.has(cmd.seq),
+    )
+    if (!unseen.length) return
+
+    const consumedSeqs: number[] = []
+    for (const cmd of unseen) {
+      handledIncomingSeqsRef.current.add(cmd.seq)
+      consumedSeqs.push(cmd.seq)
     }
-    void appendUniqueRefs([incomingRefAssetId.assetId], incomingRefAssetId.seq)
-  }, [isFocused, incomingRefAssetId])
+    onConsumeIncomingRefCommands(consumedSeqs)
+
+    const addsToRun: Array<{ assetId: string; seq: number }> = []
+    for (const cmd of unseen) {
+      if (cmd.action === 'revert' && cmd.targetSeq !== undefined) {
+        revertedIncomingSeqsRef.current.add(cmd.targetSeq)
+        const pendingIdx = addsToRun.findIndex(
+          (a) => a.seq === cmd.targetSeq && a.assetId === cmd.assetId,
+        )
+        if (pendingIdx !== -1) {
+          addsToRun.splice(pendingIdx, 1)
+          continue
+        }
+        const addedAsset = addedIncomingSeqsRef.current.get(cmd.targetSeq)
+        if (addedAsset === cmd.assetId) {
+          addedIncomingSeqsRef.current.delete(cmd.targetSeq)
+          const prev = editRefsRef.current
+          const next = prev.filter((id) => id !== addedAsset)
+          commitEditRefs(next)
+          if (prev[0] === addedAsset) setEditMarkupId(null)
+        }
+      } else if (cmd.action === 'add') {
+        addsToRun.push({ assetId: cmd.assetId, seq: cmd.seq })
+      }
+    }
+
+    if (addsToRun.length) {
+      void enqueueAppendRefs(addsToRun)
+    }
+  }, [incomingRefCommands, layer.layerId, onConsumeIncomingRefCommands])
 
   const appendUniqueRefsRef = useRef(appendUniqueRefs)
   appendUniqueRefsRef.current = appendUniqueRefs
@@ -291,14 +329,17 @@ export function LayerCard({
   }
 
   const handleResetEdits = () => {
+    editEpochRef.current += 1
     setEditPrompt(layer.prompt)
+    editRefsRef.current = layer.refImageIds
     setEditRefs(layer.refImageIds)
     setEditMarkupId(layer.markupAssetId)
   }
 
   const handleSubmit = async () => {
     const clean = editPrompt.trim()
-    const targetRefs = isModified ? editRefs : layer.refImageIds
+    const currentRefs = editRefsRef.current
+    const targetRefs = isModified ? currentRefs : layer.refImageIds
     const allowsPromptlessTask =
       targetRefs.length > 0 &&
       selectedTargets.length > 0 &&
@@ -312,7 +353,7 @@ export function LayerCard({
         sessionId: activeSessionId,
         prompt: clean,
         rootPrompt: layer.rootPrompt || layer.prompt,
-        refImageIds: editRefs,
+        refImageIds: [...currentRefs],
         markupAssetId: editMarkupId,
       })
       if (res.ok && res.layerId) {
@@ -363,18 +404,18 @@ export function LayerCard({
   }
 
   const removeRef = (assetId: string) => {
+    onFocusLayer()
     const prev = editRefsRef.current
     const next = prev.filter((id) => id !== assetId)
-    editRefsRef.current = next
-    setEditRefs(next)
+    commitEditRefs(next)
     if (prev[0] === assetId) setEditMarkupId(null)
   }
 
   const reorderRefs = (nextRefs: string[]) => {
+    onFocusLayer()
     const prev = editRefsRef.current
     if (nextRefs.join(',') === prev.join(',')) return
-    editRefsRef.current = nextRefs
-    setEditRefs(nextRefs)
+    commitEditRefs(nextRefs)
     if (prev[0] !== nextRefs[0] && editMarkupId) {
       setEditMarkupId(null)
       showToast(
@@ -912,10 +953,14 @@ export function LayerCard({
               minute: '2-digit',
             })}
           </span>
-          {promptChanged && (
+          {(promptChanged || refsChanged) && (
             <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
               <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
-              {t('提示词已修改', 'Prompt modified')}
+              {promptChanged && refsChanged
+                ? t('提示词与参考图已修改', 'Prompt & refs modified')
+                : promptChanged
+                  ? t('提示词已修改', 'Prompt modified')
+                  : t('参考图已修改', 'References modified')}
             </span>
           )}
         </div>
@@ -1037,7 +1082,11 @@ export function LayerCard({
                   className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-card)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg-muted)] hover:text-[var(--fg)] shadow-2xs cursor-pointer"
                 >
                   <Undo2 className="h-3 w-3" />
-                  {t('返回原层提示词', 'Revert to layer prompt')}
+                  {refsChanged && promptChanged
+                    ? t('还原原层内容', 'Revert layer edits')
+                    : refsChanged
+                      ? t('还原原层参考图', 'Revert references')
+                      : t('返回原层提示词', 'Revert to layer prompt')}
                 </button>
               </>
             ) : (

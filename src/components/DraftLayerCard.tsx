@@ -254,8 +254,14 @@ export function DraftLayerCard({
         <RefImageStrip
           refImageIds={draft.refImageIds}
           markupAssetId={draft.markupAssetId}
-          onReorder={(orderedIds) => reorderDraftRefs(activeSessionId, orderedIds)}
-          onRemove={(refId) => removeRefFromDraft(activeSessionId, refId)}
+          onReorder={(orderedIds) => {
+            onFocusDraft()
+            reorderDraftRefs(activeSessionId, orderedIds)
+          }}
+          onRemove={(refId) => {
+            onFocusDraft()
+            removeRefFromDraft(activeSessionId, refId)
+          }}
           onPreview={onPreview}
           onOpenMarkup={(baseAssetId) =>
             onOpenMarkup(baseAssetId, draft.markupAssetId, (markupId) =>

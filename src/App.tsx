@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   Columns2,
@@ -10,7 +10,13 @@ import {
 import { useStudioStore } from './store/useStudioStore'
 import { useI18n } from './lib/useI18n'
 import { tr } from './lib/i18n'
-import { deriveSessionLayers } from './lib/layers'
+import {
+  consumeLayerRefCommands,
+  deriveSessionLayers,
+  enqueueLayerRefCommand,
+  pruneLayerRefCommands,
+  type LayerRefCommand,
+} from './lib/layers'
 import { SessionSidebar } from './components/SessionSidebar'
 import { LayerCard } from './components/LayerCard'
 import { DraftLayerCard } from './components/DraftLayerCard'
@@ -20,6 +26,8 @@ import { ProviderModal } from './components/ProviderModal'
 import { BackupModal } from './components/BackupModal'
 import { LightboxModal } from './components/LightboxModal'
 import { MarkupModal } from './components/MarkupModal'
+
+const EMPTY_LAYER_REF_COMMANDS: LayerRefCommand[] = []
 
 export function App() {
   const initialized = useStudioStore((s) => s.initialized)
@@ -59,12 +67,7 @@ export function App() {
     onSaved: (markupId: string) => void
   } | null>(null)
   const [flashedLayerId, setFlashedLayerId] = useState<string | null>(null)
-  const [incomingRef, setIncomingRef] = useState<{
-    assetId: string
-    seq: number
-    action?: 'add' | 'revert'
-    targetSeq?: number
-  } | null>(null)
+  const [incomingRefQueue, setIncomingRefQueue] = useState<LayerRefCommand[]>([])
   const refSeq = useRef(0)
   const lastMaterialPickRef = useRef<
     | {
@@ -156,29 +159,67 @@ export function App() {
     [rawLayers, generations, activeSessionId],
   )
 
+  useEffect(() => {
+    const validLayerIds = new Set(layers.map((l) => l.layerId))
+    setIncomingRefQueue((prev) => pruneLayerRefCommands(prev, validLayerIds))
+  }, [layers])
+
+  const incomingRefCommandsByLayer = useMemo(() => {
+    const map = new Map<string, LayerRefCommand[]>()
+    for (const cmd of incomingRefQueue) {
+      let list = map.get(cmd.targetLayerId)
+      if (!list) {
+        list = []
+        map.set(cmd.targetLayerId, list)
+      }
+      list.push(cmd)
+    }
+    return map
+  }, [incomingRefQueue])
+
+  const handleConsumeIncomingRefCommands = useCallback((seqs: number[]) => {
+    if (!seqs.length) return
+    setIncomingRefQueue((prev) => consumeLayerRefCommands(prev, seqs))
+  }, [])
+
   const compareCount = compareItems.length
 
   const handlePickMaterial = (assetId: string) => {
     const state = useStudioStore.getState()
     const targetSessionId = state.activeSessionId
+    const targetLayerIdAtPick = state.focusedLayerId
     const dispatchForSessionAsset = (resolvedAssetId: string) => {
       const latest = useStudioStore.getState()
+      if (latest.activeSessionId !== targetSessionId) return
       const latestLayers = deriveSessionLayers(
         latest.layers,
         latest.generations,
         targetSessionId,
       )
-      if (latest.focusedLayerId && latestLayers.some((l) => l.layerId === latest.focusedLayerId)) {
+      const effectiveLayerId =
+        targetLayerIdAtPick && latestLayers.some((l) => l.layerId === targetLayerIdAtPick)
+          ? targetLayerIdAtPick
+          : latest.focusedLayerId && latestLayers.some((l) => l.layerId === latest.focusedLayerId)
+            ? latest.focusedLayerId
+            : null
+      if (effectiveLayerId) {
         refSeq.current += 1
         const seq = refSeq.current
         lastMaterialPickRef.current = {
           kind: 'layer',
-          layerId: latest.focusedLayerId,
+          layerId: effectiveLayerId,
           assetId: resolvedAssetId,
           seq,
           at: Date.now(),
         }
-        setIncomingRef({ assetId: resolvedAssetId, seq, action: 'add' })
+        setIncomingRefQueue((prev) =>
+          enqueueLayerRefCommand(prev, {
+            seq,
+            targetLayerId: effectiveLayerId,
+            assetId: resolvedAssetId,
+            action: 'add',
+          }),
+        )
       } else {
         const addedPromise = addRefToDraft(targetSessionId, resolvedAssetId)
         lastMaterialPickRef.current = {
@@ -213,12 +254,16 @@ export function App() {
       })
     } else {
       refSeq.current += 1
-      setIncomingRef({
-        assetId: pick.assetId,
-        seq: refSeq.current,
-        action: 'revert',
-        targetSeq: pick.seq,
-      })
+      const seq = refSeq.current
+      setIncomingRefQueue((prev) =>
+        enqueueLayerRefCommand(prev, {
+          seq,
+          targetLayerId: pick.layerId,
+          assetId: pick.assetId,
+          action: 'revert',
+          targetSeq: pick.seq,
+        }),
+      )
     }
   }
 
@@ -228,6 +273,11 @@ export function App() {
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
       else streamEndRef.current?.scrollIntoView({ behavior: 'smooth' })
     })
+  }
+
+  const handleSpawnedNewLayer = (newLayerId: string) => {
+    setFocusedLayer(newLayerId)
+    scrollToLayer(newLayerId)
   }
 
   if (!initialized) {
@@ -356,14 +406,17 @@ export function App() {
                 layer={layer}
                 isFocused={focusedLayerId === layer.layerId}
                 isFlashed={flashedLayerId === layer.layerId}
-                incomingRefAssetId={incomingRef}
+                incomingRefCommands={
+                  incomingRefCommandsByLayer.get(layer.layerId) ?? EMPTY_LAYER_REF_COMMANDS
+                }
+                onConsumeIncomingRefCommands={handleConsumeIncomingRefCommands}
                 onFocusLayer={() => setFocusedLayer(layer.layerId)}
                 onOpenMarkup={(baseAssetId, existingMarkupId, onSaved) =>
                   setMarkupDialog({ baseAssetId, existingMarkupId, onSaved })
                 }
                 onPreview={(assetId, list) => setPreview({ assetId, list })}
                 onUseAsRef={handlePickMaterial}
-                onSpawnedNewLayer={scrollToLayer}
+                onSpawnedNewLayer={handleSpawnedNewLayer}
                 onBranchToDraft={() => scrollToLayer()}
               />
             ))}
