@@ -1,4 +1,11 @@
-import { modelTargetKey, type ModelTarget } from '@/types/studio'
+import { resolveModelDisplayName } from '@/lib/modelNames'
+import { sanitizeModelParamsPatch, type ModelParamSchema } from '@/protocols'
+import {
+  modelTargetKey,
+  type GenerationParams,
+  type ModelTarget,
+  type ProviderConfig,
+} from '@/types/studio'
 
 export interface ModelChoiceItem {
   providerId: string
@@ -20,10 +27,213 @@ export interface ModelGroupItem {
   checkedChoices: ModelChoiceItem[]
 }
 
+/**
+ * 按模型展示名规范化为「同名模型键」：
+ * - 两个模型即便原始 ID 完全不同（如 `openai/gpt-image-2.6-sunburst` vs `gpt-image-2.6-sunburst`、
+ *   `black-forest-labs/flux.2-pro` vs `flux-2-pro`、`bytedance-seed/seedream-5-0-pro` vs `bytedance/seedream-5-pro`、
+ *   或用户通过简称命名为同一名字），只要命名一致即判定为同一个模型。
+ */
 export function normalizeModelGroupName(displayName: string): string {
   return String(displayName || '')
     .trim()
     .toLowerCase()
+    .replace(/[·•\-_/]+/g, ' ')
+    .replace(/([a-z])\.(\d)/g, '$1 $2')
+    .replace(/(^|[^.\d])(\d+)\.0(?=$|[^.\d])/g, '$1$2')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * 判断两个不同渠道（或不同原始 ID）的模型是否按命名属于同一个模型。
+ */
+export function isSameModelByName(
+  targetA: ModelTarget,
+  targetB: ModelTarget,
+  modelAliases: Record<string, string>,
+): boolean {
+  const nameA = normalizeModelGroupName(
+    resolveModelDisplayName(modelAliases, targetA.model, targetA.providerId),
+  )
+  const nameB = normalizeModelGroupName(
+    resolveModelDisplayName(modelAliases, targetB.model, targetB.providerId),
+  )
+  return Boolean(nameA && nameB && nameA === nameB)
+}
+
+/**
+ * 查找其他渠道中与目标模型「同名」的所有模型目标（严格按展示命名匹配，无视原始 ID 差异）。
+ */
+export function findSameNameSiblingTargets(
+  target: ModelTarget,
+  providers: ProviderConfig[],
+  modelAliases: Record<string, string>,
+): ModelTarget[] {
+  const targetNorm = normalizeModelGroupName(
+    resolveModelDisplayName(modelAliases, target.model, target.providerId),
+  )
+  if (!targetNorm) return []
+  const siblings: ModelTarget[] = []
+  for (const p of providers) {
+    if (p.id === target.providerId) continue
+    for (const m of p.models) {
+      const candNorm = normalizeModelGroupName(resolveModelDisplayName(modelAliases, m, p.id))
+      if (candNorm === targetNorm) {
+        siblings.push({ providerId: p.id, model: m })
+      }
+    }
+  }
+  return siblings
+}
+
+function matchAllowedString(
+  raw: unknown,
+  allowed: readonly string[],
+  allowFormatAlias = false,
+): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  if (allowed.includes(raw)) return raw
+  const lower = raw.toLowerCase()
+  const ciMatch = allowed.find((item) => item.toLowerCase() === lower)
+  if (ciMatch !== undefined) return ciMatch
+  if (allowFormatAlias) {
+    if (lower === 'jpg') {
+      const jpegMatch = allowed.find((item) => item.toLowerCase() === 'jpeg')
+      if (jpegMatch !== undefined) return jpegMatch
+    } else if (lower === 'jpeg') {
+      const jpgMatch = allowed.find((item) => item.toLowerCase() === 'jpg')
+      if (jpgMatch !== undefined) return jpgMatch
+    }
+  }
+  return undefined
+}
+
+/**
+ * 将源渠道的参数（或单次修改 patch）安全投影到目标渠道模型的 Schema 上：
+ * - 仅沿用目标渠道真实支持的字段，并做大小写/格式别名对齐（如 `2k` ↔ `2K`、`jpg` ↔ `jpeg`）与数值区间钳制；
+ * - 目标渠道不支持的专属字段（如 OpenRouter 独有的 `zdr`）不会泄漏；
+ * - 最终经过目标模型自身的 `sanitizeModelParamsPatch` 跑一遍互斥收敛，保证零非法组合。
+ */
+export function projectParamsToTargetSchema(
+  sourcePatch: Partial<GenerationParams>,
+  targetSchema: ModelParamSchema,
+  targetCurrentParams: GenerationParams,
+  options?: { sameProtocol?: boolean },
+): Partial<GenerationParams> {
+  const projected: Record<string, unknown> = {}
+
+  if (!targetSchema.adapted) {
+    if ('extraOptions' in sourcePatch && typeof sourcePatch.extraOptions === 'string') {
+      projected.extraOptions = sourcePatch.extraOptions
+    }
+    return projected as Partial<GenerationParams>
+  }
+
+  if ('ratio' in sourcePatch && targetSchema.ratios.length > 0) {
+    if (sourcePatch.ratio === '') {
+      projected.ratio = ''
+    } else {
+      const matched = matchAllowedString(sourcePatch.ratio, targetSchema.ratios)
+      if (matched !== undefined) projected.ratio = matched
+    }
+  }
+
+  if ('resolution' in sourcePatch && targetSchema.resolutions.length > 0) {
+    if (sourcePatch.resolution === '') {
+      projected.resolution = ''
+    } else {
+      const matched = matchAllowedString(sourcePatch.resolution, targetSchema.resolutions)
+      if (matched !== undefined) projected.resolution = matched
+    }
+  }
+
+  if ('size' in sourcePatch && typeof sourcePatch.size === 'string') {
+    if (targetSchema.sizeMode === 'fixed-sizes') {
+      if (sourcePatch.size === '') {
+        projected.size = ''
+      } else {
+        const matched = matchAllowedString(
+          sourcePatch.size,
+          targetSchema.fixedSizes.map((s) => s.value),
+        )
+        if (matched !== undefined) projected.size = matched
+      }
+    } else if (
+      sourcePatch.size === '' ||
+      targetSchema.controls.some((c) => c.key === 'size')
+    ) {
+      projected.size = sourcePatch.size
+    }
+  }
+
+  if ('quality' in sourcePatch && targetSchema.qualities.length > 0) {
+    const matched = matchAllowedString(
+      sourcePatch.quality,
+      targetSchema.qualities.map((q) => q.value),
+    )
+    if (matched !== undefined) projected.quality = matched
+  }
+
+  if ('outputFormat' in sourcePatch && targetSchema.formats.length > 0) {
+    const matched = matchAllowedString(
+      sourcePatch.outputFormat,
+      targetSchema.formats.map((f) => f.value),
+      true,
+    )
+    if (matched !== undefined) projected.outputFormat = matched
+  }
+
+  if ('n' in sourcePatch && typeof sourcePatch.n === 'number' && Number.isFinite(sourcePatch.n)) {
+    if (targetSchema.maxCount > 1) {
+      projected.n = Math.max(1, Math.min(targetSchema.maxCount, Math.round(sourcePatch.n)))
+    } else {
+      projected.n = 1
+    }
+  }
+
+  for (const ctrl of targetSchema.controls) {
+    if (ctrl.key === 'size') continue
+    if (!(ctrl.key in sourcePatch)) continue
+    const val = sourcePatch[ctrl.key]
+    if (ctrl.kind === 'pills') {
+      const matched = matchAllowedString(
+        String(val ?? ''),
+        ctrl.options.map((o) => o.value),
+      )
+      if (matched !== undefined) projected[ctrl.key] = matched
+    } else if (ctrl.kind === 'boolean') {
+      if (typeof val === 'boolean') {
+        projected[ctrl.key] = val
+      } else if (val === null && ctrl.allowDefault) {
+        projected[ctrl.key] = null
+      }
+    } else if (ctrl.kind === 'number') {
+      if (val === null) {
+        projected[ctrl.key] = null
+      } else if (typeof val === 'number' && Number.isFinite(val)) {
+        let clamped = val
+        if (typeof ctrl.min === 'number') clamped = Math.max(ctrl.min, clamped)
+        if (typeof ctrl.max === 'number') clamped = Math.min(ctrl.max, clamped)
+        projected[ctrl.key] = clamped
+      }
+    } else if (ctrl.kind === 'text') {
+      if (typeof val === 'string') {
+        projected[ctrl.key] = val
+      }
+    }
+  }
+
+  if (
+    options?.sameProtocol &&
+    'extraOptions' in sourcePatch &&
+    typeof sourcePatch.extraOptions === 'string'
+  ) {
+    projected.extraOptions = sourcePatch.extraOptions
+  }
+
+  const rawProjected = projected as Partial<GenerationParams>
+  if (Object.keys(rawProjected).length === 0) return {}
+  return sanitizeModelParamsPatch(targetSchema, targetCurrentParams, rawProjected)
 }
 
 export function resolveActiveGroupChoice(

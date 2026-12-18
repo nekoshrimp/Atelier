@@ -8,6 +8,7 @@ import {
   Code2,
   GripVertical,
   ImagePlus,
+  Link2,
   Maximize2,
   Pencil,
   RotateCcw,
@@ -98,6 +99,7 @@ export function BottomDock({
   const modelOrder = useStudioStore((s) => s.modelOrder)
   const modelAliases = useStudioStore((s) => s.modelAliases)
   const modelParamsByTarget = useStudioStore((s) => s.modelParamsByTarget)
+  const crossChannelParamSync = useStudioStore((s) => s.crossChannelParamSync)
   const jumpSignal = useStudioStore((s) => s.jumpSignal)
 
   const toggleModelTarget = useStudioStore((s) => s.toggleModelTarget)
@@ -107,6 +109,8 @@ export function BottomDock({
   const getEffectiveModelParams = useStudioStore((s) => s.getEffectiveModelParams)
   const patchModelParams = useStudioStore((s) => s.patchModelParams)
   const resetModelParams = useStudioStore((s) => s.resetModelParams)
+  const setCrossChannelParamSync = useStudioStore((s) => s.setCrossChannelParamSync)
+  const carryOverModelParams = useStudioStore((s) => s.carryOverModelParams)
   const uploadMaterialFiles = useStudioStore((s) => s.uploadMaterialFiles)
   const resolveAssetForSession = useStudioStore((s) => s.resolveAssetForSession)
   const showToast = useStudioStore((s) => s.showToast)
@@ -544,8 +548,18 @@ export function BottomDock({
   const inspectedParams = useMemo(() => {
     if (!inspectedTarget) return null
     void modelParamsByTarget
+    void crossChannelParamSync
+    void modelAliases
+    void providers
     return getEffectiveModelParams(inspectedTarget)
-  }, [inspectedTarget, modelParamsByTarget, getEffectiveModelParams])
+  }, [
+    inspectedTarget,
+    modelParamsByTarget,
+    crossChannelParamSync,
+    modelAliases,
+    providers,
+    getEffectiveModelParams,
+  ])
 
   const [adaptedJsonOpenKey, setAdaptedJsonOpenKey] = useState<string | null>(null)
   const currentInspectedKey = inspectedChoice?.key ?? null
@@ -588,6 +602,14 @@ export function BottomDock({
           currentEditingKey: editingTargetKey,
         })
         if (nextInspectKey && nextInspectKey !== editingTargetKey) {
+          const fromChoice = allModelChoices.find((c) => c.key === editingTargetKey)
+          const toChoice = allModelChoices.find((c) => c.key === nextInspectKey)
+          if (fromChoice && toChoice) {
+            carryOverModelParams(
+              { providerId: fromChoice.providerId, model: fromChoice.model },
+              { providerId: toChoice.providerId, model: toChoice.model },
+            )
+          }
           setEditingTargetKey(nextInspectKey)
         }
       }
@@ -598,11 +620,21 @@ export function BottomDock({
       allModelChoices,
       groupedModelItems,
       selectedTargets,
+      carryOverModelParams,
     ],
   )
 
   const handleSwitchGroupChannel = useCallback(
     (group: ModelGroupItem, nextChoice: ModelChoiceItem, source: 'bar' | 'drawer' | 'header') => {
+      const fromChoice =
+        source === 'header' && inspectedChoice ? inspectedChoice : group.activeChoice
+      if (fromChoice.key !== nextChoice.key) {
+        carryOverModelParams(
+          { providerId: fromChoice.providerId, model: fromChoice.model },
+          { providerId: nextChoice.providerId, model: nextChoice.model },
+        )
+      }
+
       const res = computeChannelSwitch({
         group,
         nextChoice,
@@ -634,6 +666,8 @@ export function BottomDock({
       closeChannelPicker()
     },
     [
+      inspectedChoice,
+      carryOverModelParams,
       selectedTargets,
       allModelChoices,
       updatePreferredChannel,
@@ -2068,51 +2102,83 @@ export function BottomDock({
                 </div>
               </div>
 
-              {/* 多渠道时提供通道快速筛选胶囊（默认「全部通道」跨渠道去重混排，支持自由拖拽排序与点渠道名换通道） */}
+              {/* 多渠道时提供通道快速筛选胶囊 + 同名跨渠道设置沿用开关 */}
               {hasMultiProviders && (
-                <div className="mb-2.5 flex flex-wrap items-center gap-2">
-                  <span className="text-[11px] font-medium text-[var(--fg-subtle)]">
-                    {t('通道筛选', 'Channel')}
-                  </span>
-                  <SlidingPills
-                    variant="track"
-                    animateChanges={allowInnerPillSlide}
-                    value={drawerChannelFilter}
-                    onChange={handleChannelFilterChange}
-                    options={[
-                      {
-                        value: '__all__',
-                        title:
-                          groupedModelItems.length < allModelChoices.length
-                            ? t(
-                                `共 ${groupedModelItems.length} 个模型（同名多通道已聚合，总计 ${allModelChoices.length} 项通道配置）`,
-                                `${groupedModelItems.length} unique models (${allModelChoices.length} channel entries total)`,
-                              )
-                            : undefined,
-                        label: (
-                          <>
-                            <span>{t('全部通道', 'All')}</span>
-                            <span className="text-[10px] opacity-65 tabular-nums">
-                              {groupedModelItems.length}
-                            </span>
-                          </>
-                        ),
-                      },
-                      ...providers
-                        .filter((p) => p.models.length > 0)
-                        .map((p) => ({
-                          value: p.id,
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-medium text-[var(--fg-subtle)]">
+                      {t('通道筛选', 'Channel')}
+                    </span>
+                    <SlidingPills
+                      variant="track"
+                      animateChanges={allowInnerPillSlide}
+                      value={drawerChannelFilter}
+                      onChange={handleChannelFilterChange}
+                      options={[
+                        {
+                          value: '__all__',
+                          title:
+                            groupedModelItems.length < allModelChoices.length
+                              ? t(
+                                  `共 ${groupedModelItems.length} 个模型（同名多通道已聚合，总计 ${allModelChoices.length} 项通道配置）`,
+                                  `${groupedModelItems.length} unique models (${allModelChoices.length} channel entries total)`,
+                                )
+                              : undefined,
                           label: (
                             <>
-                              <span>{p.name}</span>
+                              <span>{t('全部通道', 'All')}</span>
                               <span className="text-[10px] opacity-65 tabular-nums">
-                                {p.models.length}
+                                {groupedModelItems.length}
                               </span>
                             </>
                           ),
-                        })),
-                    ]}
-                  />
+                        },
+                        ...providers
+                          .filter((p) => p.models.length > 0)
+                          .map((p) => ({
+                            value: p.id,
+                            label: (
+                              <>
+                                <span>{p.name}</span>
+                                <span className="text-[10px] opacity-65 tabular-nums">
+                                  {p.models.length}
+                                </span>
+                              </>
+                            ),
+                          })),
+                      ]}
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={crossChannelParamSync}
+                    onClick={() =>
+                      setCrossChannelParamSync(!crossChannelParamSync, inspectedTarget)
+                    }
+                    title={t(
+                      '按模型名称判定同一模型（无视不同渠道的原始 ID 差异）：开启后切换渠道或修改参数自动沿用兼容设置；关闭后各渠道完全独立配置',
+                      'Matches models across channels by name regardless of raw ID differences: when on, compatible settings carry over and sync across channels; when off, each channel is configured independently',
+                    )}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                      crossChannelParamSync
+                        ? 'bg-[var(--surface-2)] text-[var(--fg)] ring-1 ring-[var(--border-strong)]'
+                        : 'bg-[var(--surface-note)] text-[var(--fg-subtle)] hover:text-[var(--fg)]'
+                    }`}
+                  >
+                    <Link2 className="h-3 w-3 shrink-0" />
+                    <span>{t('跨渠道沿用设置', 'Carry Settings Across Channels')}</span>
+                    <span
+                      className={`rounded px-1 py-0.2 text-[10px] ${
+                        crossChannelParamSync
+                          ? 'bg-[var(--primary)] text-[var(--primary-fg)]'
+                          : 'bg-[var(--surface-card)] text-[var(--fg-subtle)]'
+                      }`}
+                    >
+                      {crossChannelParamSync ? t('开', 'On') : t('关', 'Off')}
+                    </span>
+                  </button>
                 </div>
               )}
 

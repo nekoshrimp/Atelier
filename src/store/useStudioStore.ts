@@ -40,13 +40,16 @@ import {
   updateSession,
 } from '@/storage/sessions'
 import {
+  buildModelRankMap,
   clearAllProviderKeys,
+  loadCrossChannelParamSync,
   loadModelAliases,
   loadModelOrder,
   loadModelParamsMap,
   loadProviders,
   loadSelectedTargets,
   removeProvider,
+  saveCrossChannelParamSync,
   saveModelAliases,
   saveModelOrder,
   saveModelParamsMap,
@@ -58,10 +61,16 @@ import {
   ApiError,
   generateImages,
   getModelParamSchema,
+  resolveProtocol,
   supportsPromptlessTask,
   toBlob,
   type RefImageInput,
 } from '@/protocols'
+import {
+  findSameNameSiblingTargets,
+  isSameModelByName,
+  projectParamsToTargetSchema,
+} from '@/lib/modelGroups'
 import { computeBlobSha256, imageExtension, imageMimeType } from '@/storage/imageMeta'
 import {
   canDeleteSingleOutputAsset,
@@ -154,6 +163,8 @@ interface StudioState {
   modelAliases: Record<string, string>
   /** 每个模型完全独立保存各自的参数（key = `${providerId}::${model}`） */
   modelParamsByTarget: Record<string, Partial<GenerationParams>>
+  /** 是否开启「同名模型跨渠道设置沿用」（默认开启，按模型命名匹配，无视原始 ID 差异） */
+  crossChannelParamSync: boolean
 
   draftsBySession: Record<string, DraftLayerState>
   focusedLayerId: string | null
@@ -197,6 +208,8 @@ interface StudioState {
   getEffectiveModelParams: (target: ModelTarget) => GenerationParams
   patchModelParams: (target: ModelTarget, patch: Partial<GenerationParams>) => void
   resetModelParams: (target: ModelTarget) => void
+  setCrossChannelParamSync: (enabled: boolean, anchorTarget?: ModelTarget | null) => void
+  carryOverModelParams: (fromTarget: ModelTarget, toTarget: ModelTarget) => void
 
   // Draft & Layer focus
   setFocusedLayer: (layerId: string | null) => void
@@ -492,6 +505,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   modelOrder: [],
   modelAliases: {},
   modelParamsByTarget: {},
+  crossChannelParamSync: loadCrossChannelParamSync(),
 
   draftsBySession: loadDraftsMap(),
   focusedLayerId: null,
@@ -549,6 +563,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         providers,
       )
       const modelParamsByTarget = loadModelParamsMap()
+      const crossChannelParamSync = loadCrossChannelParamSync()
       const loadedDrafts = loadDraftsMap()
       const [rawSessions, layers, generations, assets, usage] = await Promise.all([
         ensureInitialSessions(),
@@ -660,6 +675,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         modelOrder,
         modelAliases,
         modelParamsByTarget,
+        crossChannelParamSync,
         draftsBySession,
         sessions: cleanedSessions,
         activeSessionId,
@@ -1153,17 +1169,85 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const state = get()
     const provider = state.providers.find((p) => p.id === target.providerId) || null
     const schema = getModelParamSchema(provider, target.model)
-    const saved = state.modelParamsByTarget[modelTargetKey(target)] || {}
-    return { ...schema.defaults, ...saved }
+    const saved = state.modelParamsByTarget[modelTargetKey(target)]
+    if (saved && Object.keys(saved).length > 0) {
+      return { ...schema.defaults, ...saved } as GenerationParams
+    }
+
+    // 开启「跨渠道设置沿用」且当前通道尚无独立配置时，按模型命名从其他已配置渠道动态沿用兼容参数
+    if (state.crossChannelParamSync) {
+      const siblings = findSameNameSiblingTargets(target, state.providers, state.modelAliases)
+      if (siblings.length > 0) {
+        const selectedKeySet = new Set(state.selectedTargets.map((t) => modelTargetKey(t)))
+        const rankMap = buildModelRankMap(state.modelOrder, state.providers)
+        const rankedSiblings = siblings.slice().sort((a, b) => {
+          const aSel = selectedKeySet.has(modelTargetKey(a)) ? 0 : 1
+          const bSel = selectedKeySet.has(modelTargetKey(b)) ? 0 : 1
+          if (aSel !== bSel) return aSel - bSel
+          return (
+            (rankMap.get(modelTargetKey(a)) ?? 99999) - (rankMap.get(modelTargetKey(b)) ?? 99999)
+          )
+        })
+        const targetProtocol = provider ? resolveProtocol(provider) : null
+        for (const sib of rankedSiblings) {
+          const sibSaved = state.modelParamsByTarget[modelTargetKey(sib)]
+          if (!sibSaved || Object.keys(sibSaved).length === 0) continue
+          const sibProvider = state.providers.find((p) => p.id === sib.providerId) || null
+          const sibSchema = getModelParamSchema(sibProvider, sib.model)
+          const sibEffective = { ...sibSchema.defaults, ...sibSaved } as GenerationParams
+          const inherited = projectParamsToTargetSchema(
+            sibEffective,
+            schema,
+            { ...schema.defaults } as GenerationParams,
+            {
+              sameProtocol: Boolean(
+                sibProvider && targetProtocol && resolveProtocol(sibProvider) === targetProtocol,
+              ),
+            },
+          )
+          return { ...schema.defaults, ...inherited } as GenerationParams
+        }
+      }
+    }
+
+    return { ...schema.defaults } as GenerationParams
   },
 
   patchModelParams(target, patch) {
     const key = modelTargetKey(target)
     set((s) => {
-      const next = {
+      const next: Record<string, Partial<GenerationParams>> = {
         ...s.modelParamsByTarget,
         [key]: { ...(s.modelParamsByTarget[key] || {}), ...patch },
       }
+
+      if (s.crossChannelParamSync) {
+        const sourceProvider = s.providers.find((p) => p.id === target.providerId) || null
+        const sourceProtocol = sourceProvider ? resolveProtocol(sourceProvider) : null
+        const sourceSchema = getModelParamSchema(sourceProvider, target.model)
+        const sourceEffective = { ...sourceSchema.defaults, ...next[key] } as GenerationParams
+        const siblings = findSameNameSiblingTargets(target, s.providers, s.modelAliases)
+        for (const sib of siblings) {
+          const sibKey = modelTargetKey(sib)
+          const sibProvider = s.providers.find((p) => p.id === sib.providerId) || null
+          const sibProtocol = sibProvider ? resolveProtocol(sibProvider) : null
+          const sibSchema = getModelParamSchema(sibProvider, sib.model)
+          const sibPrev = next[sibKey]
+          const sibHasSaved = Boolean(sibPrev && Object.keys(sibPrev).length > 0)
+          const sibCurrent = { ...sibSchema.defaults, ...(sibPrev || {}) } as GenerationParams
+          // 目标通道尚未落盘过配置时，从源通道完整投影一次，避免丢失先前已设的其他参数
+          const projected = projectParamsToTargetSchema(
+            sibHasSaved ? patch : sourceEffective,
+            sibSchema,
+            sibCurrent,
+            { sameProtocol: Boolean(sourceProtocol && sibProtocol && sourceProtocol === sibProtocol) },
+          )
+          if (Object.keys(projected).length > 0) {
+            next[sibKey] = { ...(sibPrev || {}), ...projected }
+          }
+        }
+      }
+
       saveModelParamsMap(next)
       return { modelParamsByTarget: next }
     })
@@ -1172,10 +1256,66 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   resetModelParams(target) {
     const key = modelTargetKey(target)
     set((s) => {
-      const { [key]: _drop, ...rest } = s.modelParamsByTarget
-      saveModelParamsMap(rest)
-      return { modelParamsByTarget: rest }
+      const next = { ...s.modelParamsByTarget }
+      delete next[key]
+      if (s.crossChannelParamSync) {
+        const siblings = findSameNameSiblingTargets(target, s.providers, s.modelAliases)
+        for (const sib of siblings) {
+          delete next[modelTargetKey(sib)]
+        }
+      }
+      saveModelParamsMap(next)
+      return { modelParamsByTarget: next }
     })
+  },
+
+  setCrossChannelParamSync(enabled, anchorTarget) {
+    saveCrossChannelParamSync(enabled)
+    set({ crossChannelParamSync: enabled })
+    if (enabled && anchorTarget) {
+      const state = get()
+      const siblings = findSameNameSiblingTargets(anchorTarget, state.providers, state.modelAliases)
+      for (const sib of siblings) {
+        get().carryOverModelParams(anchorTarget, sib)
+      }
+    }
+  },
+
+  carryOverModelParams(fromTarget, toTarget) {
+    const state = get()
+    if (!state.crossChannelParamSync) return
+    const fromKey = modelTargetKey(fromTarget)
+    const toKey = modelTargetKey(toTarget)
+    if (fromKey === toKey) return
+    if (!isSameModelByName(fromTarget, toTarget, state.modelAliases)) return
+
+    const fromEffective = state.getEffectiveModelParams(fromTarget)
+    const fromProvider = state.providers.find((p) => p.id === fromTarget.providerId) || null
+    const toProvider = state.providers.find((p) => p.id === toTarget.providerId) || null
+    const toSchema = getModelParamSchema(toProvider, toTarget.model)
+    const toSavedPrev = state.modelParamsByTarget[toKey] || {}
+    const toCurrent = { ...toSchema.defaults, ...toSavedPrev } as GenerationParams
+    const projected = projectParamsToTargetSchema(fromEffective, toSchema, toCurrent, {
+      sameProtocol: Boolean(
+        fromProvider && toProvider && resolveProtocol(fromProvider) === resolveProtocol(toProvider),
+      ),
+    })
+    if (Object.keys(projected).length === 0) return
+
+    const nextToSaved: Partial<GenerationParams> = { ...toSavedPrev, ...projected }
+    const unchanged =
+      Object.keys(nextToSaved).length === Object.keys(toSavedPrev).length &&
+      (Object.keys(nextToSaved) as Array<keyof GenerationParams>).every(
+        (k) => nextToSaved[k] === toSavedPrev[k],
+      )
+    if (unchanged) return
+
+    const next = {
+      ...state.modelParamsByTarget,
+      [toKey]: nextToSaved,
+    }
+    saveModelParamsMap(next)
+    set({ modelParamsByTarget: next })
   },
 
   setFocusedLayer(layerId) {

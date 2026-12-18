@@ -16,11 +16,13 @@ import {
 } from './generations'
 import { createSession, ensureInitialSessions, listSessions, saveSessionOrder } from './sessions'
 import {
+  loadCrossChannelParamSync,
   loadModelOrder,
   loadPreferredModelChannels,
   loadProviders,
   loadSelectedTargets,
   PROVIDER_QUICK_TEMPLATES,
+  saveCrossChannelParamSync,
   saveModelOrder,
   savePreferredModelChannels,
   saveSelectedTargets,
@@ -38,7 +40,9 @@ import { formatAutoModelShortName, formatCompareItemLabel, resolveModelDisplayNa
 import {
   computeChannelSwitch,
   groupModelChoicesByName,
+  isSameModelByName,
   moveKeyBlockInOrder,
+  normalizeModelGroupName,
   pickTargetForChannelFilter,
   type ModelChoiceItem,
 } from '@/lib/modelGroups'
@@ -798,5 +802,131 @@ describe('clean atelier-studio v1 storage, layer model, and backup engine', () =
       'p_cors::gpt-image-2.6-sunburst',
       'p_or::openai/gpt-image-2.6-sunburst',
     ])
+  })
+
+  it('按模型命名判定同一模型（不同原始 ID 同样视为同一模型）并支持跨渠道设置沿用与安全投影', async () => {
+    // 1) 不同原始 ID 只要规范化命名一致即判定为同一模型；不同版本/变体绝不误合并
+    expect(normalizeModelGroupName('FLUX.2 Pro')).toBe(normalizeModelGroupName('FLUX 2 Pro'))
+    expect(normalizeModelGroupName('Seedream 5.0 Pro')).toBe(
+      normalizeModelGroupName('Seedream 5 Pro'),
+    )
+    expect(normalizeModelGroupName('Grok Imagine Image 2.0')).toBe(
+      normalizeModelGroupName('Grok Imagine Image 2'),
+    )
+    expect(normalizeModelGroupName('Qwen Image 3.0 Pro')).toBe(
+      normalizeModelGroupName('Qwen Image 3 Pro'),
+    )
+    expect(normalizeModelGroupName('GPT Image 2.6 Sunburst')).not.toBe(
+      normalizeModelGroupName('GPT Image 2.6 Flare'),
+    )
+    expect(normalizeModelGroupName('Seedream 5.0 Pro')).not.toBe(
+      normalizeModelGroupName('Seedream 5.5 Pro'),
+    )
+
+    // 2) 配置两个不同协议、不同原始 ID 但同名的渠道：OpenRouter 与 OpenAI CORS 代理
+    const pOr = upsertProvider({
+      name: 'openrouter',
+      protocol: 'openrouter',
+      baseURL: 'https://openrouter.ai/api/v1',
+      models: ['openai/gpt-image-2.6-sunburst', 'bytedance-seed/seedream-5-0-pro'],
+    }).find((p) => p.name === 'openrouter')!
+
+    const pCors = upsertProvider({
+      name: 'CORS',
+      protocol: 'openai-images',
+      baseURL: 'https://cors-proxy.example.com/v1',
+      models: ['gpt-image-2.6-sunburst'],
+    }).find((p) => p.name === 'CORS')!
+
+    const pVolc = upsertProvider({
+      name: '火山方舟',
+      protocol: 'volcengine',
+      baseURL: 'https://ark.cn-beijing.volces.com/api/v3',
+      models: ['doubao-seedream-5-0-pro-260628'],
+    }).find((p) => p.name === '火山方舟')!
+
+    const orSunburst = { providerId: pOr.id, model: 'openai/gpt-image-2.6-sunburst' }
+    const corsSunburst = { providerId: pCors.id, model: 'gpt-image-2.6-sunburst' }
+    const orSeedream = { providerId: pOr.id, model: 'bytedance-seed/seedream-5-0-pro' }
+    const volcSeedream = { providerId: pVolc.id, model: 'doubao-seedream-5-0-pro-260628' }
+
+    await useStudioStore.getState().init()
+    expect(useStudioStore.getState().crossChannelParamSync).toBe(true)
+    expect(isSameModelByName(orSunburst, corsSunburst, {})).toBe(true)
+
+    // 3) 在 OpenRouter 上调整参数（含 OpenRouter 专属 zdr 与跨协议 extraOptions）
+    useStudioStore.getState().patchModelParams(orSunburst, {
+      ratio: '16:9',
+      resolution: '2k',
+      quality: 'high',
+      n: 2,
+      background: 'transparent',
+      outputFormat: 'png',
+      zdr: true,
+      extraOptions: '{"provider":{"sort":"price"}}',
+    })
+
+    // 不同原始 ID 的 CORS 渠道自动沿用全部兼容设置，且不泄漏 OpenRouter 专属 zdr 或跨协议 extraOptions
+    const corsEffective = useStudioStore.getState().getEffectiveModelParams(corsSunburst)
+    expect(corsEffective.ratio).toBe('16:9')
+    expect(corsEffective.resolution).toBe('2k')
+    expect(corsEffective.quality).toBe('high')
+    expect(corsEffective.n).toBe(2)
+    expect(corsEffective.background).toBe('transparent')
+    expect(corsEffective.outputFormat).toBe('png')
+    expect(corsEffective.zdr).toBeUndefined()
+    expect(corsEffective.extraOptions || '').toBe('')
+
+    // 4) 切回 OpenRouter 时（CORS -> OpenRouter 沿用），共享参数生效同时保留 OpenRouter 专属 zdr
+    useStudioStore.getState().patchModelParams(corsSunburst, { ratio: '3:2', size: '' })
+    useStudioStore.getState().carryOverModelParams(corsSunburst, orSunburst)
+    const orAfterBack = useStudioStore.getState().getEffectiveModelParams(orSunburst)
+    expect(orAfterBack.ratio).toBe('3:2')
+    expect(orAfterBack.zdr).toBe(true)
+
+    // 5) 全新渠道（未落盘任何独立设置）按命名自动动态继承已配置渠道的兼容参数
+    const pRelay = upsertProvider({
+      name: 'NewAPI',
+      protocol: 'openai-images',
+      baseURL: 'https://relay.example.com/v1',
+      models: ['gpt-image-2.6-sunburst-20261201'],
+    }).find((p) => p.name === 'NewAPI')!
+    await useStudioStore.getState().refreshFromDB()
+    const relaySunburst = { providerId: pRelay.id, model: 'gpt-image-2.6-sunburst-20261201' }
+    const relayEffective = useStudioStore.getState().getEffectiveModelParams(relaySunburst)
+    expect(relayEffective.ratio).toBe('3:2')
+    expect(relayEffective.resolution).toBe('2k')
+    expect(relayEffective.quality).toBe('high')
+
+    // 6) 两个完全不同原始 ID 的模型，通过自定义简称改为同一名字后，立即按同一模型沿用设置
+    useStudioStore.getState().patchModelParams(orSeedream, { ratio: '21:9', resolution: '2k' })
+    expect(isSameModelByName(orSeedream, volcSeedream, useStudioStore.getState().modelAliases)).toBe(
+      false,
+    )
+    useStudioStore.getState().setModelAlias(volcSeedream, 'Seedream 5.0 Pro')
+    expect(isSameModelByName(orSeedream, volcSeedream, useStudioStore.getState().modelAliases)).toBe(
+      true,
+    )
+    const volcInherited = useStudioStore.getState().getEffectiveModelParams(volcSeedream)
+    expect(volcInherited.ratio).toBe('21:9')
+    expect(volcInherited.resolution).toBe('2k')
+
+    // 7) 关闭「跨渠道沿用设置」后，各渠道完全独立修改且状态持久化；恢复默认在开启时同步清空同名组
+    useStudioStore.getState().setCrossChannelParamSync(false)
+    expect(loadCrossChannelParamSync()).toBe(false)
+    useStudioStore.getState().patchModelParams(corsSunburst, { ratio: '1:1', size: '' })
+    expect(useStudioStore.getState().getEffectiveModelParams(corsSunburst).ratio).toBe('1:1')
+    expect(useStudioStore.getState().getEffectiveModelParams(orSunburst).ratio).toBe('3:2')
+
+    // 重新开启并以 CORS 为锚点同步回 OpenRouter
+    useStudioStore.getState().setCrossChannelParamSync(true, corsSunburst)
+    expect(loadCrossChannelParamSync()).toBe(true)
+    expect(useStudioStore.getState().getEffectiveModelParams(orSunburst).ratio).toBe('1:1')
+    saveCrossChannelParamSync(true)
+
+    // 开启态下重置一个渠道，同名跨渠道同步恢复默认，不会回弹旧设置
+    useStudioStore.getState().resetModelParams(orSunburst)
+    expect(useStudioStore.getState().getEffectiveModelParams(orSunburst).ratio).toBe('auto')
+    expect(useStudioStore.getState().getEffectiveModelParams(corsSunburst).ratio).toBe('auto')
   })
 })

@@ -16,6 +16,7 @@ export const MODEL_PARAMS_KEY = 'atelier.modelParams.v1'
 export const MODEL_ORDER_KEY = 'atelier.modelOrder.v1'
 export const MODEL_ALIASES_KEY = 'atelier.modelAliases.v1'
 export const PREFERRED_MODEL_CHANNELS_KEY = 'atelier.preferredModelChannels.v1'
+export const CROSS_CHANNEL_PARAM_SYNC_KEY = 'atelier.crossChannelParamSync.v1'
 
 export const DEFAULT_TIMEOUT_MS = 180000
 export const MIN_TIMEOUT_MS = 30000
@@ -456,6 +457,22 @@ export function loadPreferredModelChannels(): Record<string, string> {
 export function savePreferredModelChannels(map: Record<string, string>): void {
   if (typeof localStorage === 'undefined') return
   localStorage.setItem(PREFERRED_MODEL_CHANNELS_KEY, JSON.stringify(map))
+}
+
+export function loadCrossChannelParamSync(): boolean {
+  if (typeof localStorage === 'undefined') return true
+  try {
+    const raw = localStorage.getItem(CROSS_CHANNEL_PARAM_SYNC_KEY)
+    if (raw === null) return true
+    return raw !== 'false' && raw !== '0'
+  } catch {
+    return true
+  }
+}
+
+export function saveCrossChannelParamSync(enabled: boolean): void {
+  if (typeof localStorage === 'undefined') return
+  localStorage.setItem(CROSS_CHANNEL_PARAM_SYNC_KEY, enabled ? 'true' : 'false')
 }
 
 export function buildModelRankMap(
