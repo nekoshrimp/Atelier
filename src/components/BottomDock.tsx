@@ -137,6 +137,8 @@ export function BottomDock({
   const [materialDragOver, setMaterialDragOver] = useState(false)
   const [flashedAssetId, setFlashedAssetId] = useState<string | null>(null)
   const [flashedModelKey, setFlashedModelKey] = useState<string | null>(null)
+  // 保留最近一次已应用提示内容，使底部提示条收缩关闭动画期间文字不瞬闪消失
+  const [retainedAppliedNotice, setRetainedAppliedNotice] = useState(appliedParamNotice)
 
   // 收起底栏与展开抽屉共享的按住拖拽实时自动排序状态
   const [liveOrder, setLiveOrder] = useState<string[] | null>(null)
@@ -248,6 +250,7 @@ export function BottomDock({
       setFlashedModelKey(null)
       return
     }
+    setRetainedAppliedNotice(appliedParamNotice)
     const targetKey = modelTargetKey(appliedParamNotice.target)
     setFlashedModelKey(targetKey)
     const matchedGroup = groupedModelItems.find((g) => g.choices.some((c) => c.key === targetKey))
@@ -2691,54 +2694,85 @@ export function BottomDock({
           </div>
         )}
 
-        {/* 从某楼点击参数摘要后常驻的「已应用 + 撤销」提示条（直到点撤销或下次手动改参数才消失） */}
-        {appliedParamNotice && (
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-note)] px-3 py-1.5 text-[11px] text-[var(--fg)]">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <SlidersHorizontal className="h-3 w-3 shrink-0 text-[var(--accent)]" />
-              <span className="truncate font-medium">
-                {t(
-                  `已应用 #${String(appliedParamNotice.layerIndex).padStart(2, '0')} · ${hasMultiProviders && appliedParamNotice.providerName ? `${appliedParamNotice.providerName} · ` : ''}${appliedParamNotice.displayName} 参数`,
-                  `Applied #${String(appliedParamNotice.layerIndex).padStart(2, '0')} · ${hasMultiProviders && appliedParamNotice.providerName ? `${appliedParamNotice.providerName} · ` : ''}${appliedParamNotice.displayName} params`,
+        {/* 从某楼点击参数摘要后常驻的「已应用 + 撤销」提示条（始终常驻 0fr 容器，保证首下点击也有完整平滑伸缩动效） */}
+        {(() => {
+          const displayedNotice = appliedParamNotice ?? retainedAppliedNotice
+          const noticeVisible = appliedParamNotice !== null
+          return (
+            <div
+              aria-hidden={!noticeVisible}
+              inert={!noticeVisible ? true : undefined}
+              style={{
+                display: 'grid',
+                gridTemplateRows: noticeVisible ? '1fr' : '0fr',
+                opacity: noticeVisible ? 1 : 0,
+                marginBottom: noticeVisible ? '8px' : '0px',
+                transition: noticeVisible
+                  ? 'grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease, margin-bottom 220ms cubic-bezier(0.22, 1, 0.36, 1)'
+                  : 'grid-template-rows 180ms cubic-bezier(0.32, 0.72, 0, 1), opacity 130ms ease, margin-bottom 180ms cubic-bezier(0.32, 0.72, 0, 1)',
+              }}
+              className={noticeVisible ? '' : 'pointer-events-none'}
+            >
+              <div className="overflow-hidden">
+                {displayedNotice && (
+                  <div
+                    style={{
+                      transform: noticeVisible ? 'translate3d(0, 0, 0)' : 'translate3d(0, 6px, 0)',
+                      transition: noticeVisible
+                        ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'
+                        : 'transform 160ms cubic-bezier(0.32, 0.72, 0, 1)',
+                    }}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-note)] px-3 py-1.5 text-[11px] text-[var(--fg)]"
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <SlidersHorizontal className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                      <span className="truncate font-medium">
+                        {t(
+                          `已应用 #${String(displayedNotice.layerIndex).padStart(2, '0')} · ${hasMultiProviders && displayedNotice.providerName ? `${displayedNotice.providerName} · ` : ''}${displayedNotice.displayName} 参数`,
+                          `Applied #${String(displayedNotice.layerIndex).padStart(2, '0')} · ${hasMultiProviders && displayedNotice.providerName ? `${displayedNotice.providerName} · ` : ''}${displayedNotice.displayName} params`,
+                        )}
+                      </span>
+                      {displayedNotice.summary && (
+                        <span className="shrink-0 rounded bg-[var(--surface-card)] px-1.5 py-0.2 text-[10px] text-[var(--fg-muted)] tabular-nums">
+                          {displayedNotice.summary}
+                        </span>
+                      )}
+                      <span className="hidden md:inline text-[10px] text-[var(--fg-subtle)]">
+                        · {t('再点或下次手动改动后自动消失', 'Click again or edit manually to dismiss')}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const key = modelTargetKey(displayedNotice.target)
+                          if (
+                            drawerChannelFilter !== '__all__' &&
+                            !key.startsWith(`${drawerChannelFilter}::`)
+                          ) {
+                            setDrawerChannelFilter('__all__')
+                          }
+                          setEditingTargetKey(key)
+                        }}
+                        className="rounded-lg bg-[var(--surface-card)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg-muted)] transition hover:bg-[var(--surface-2)] hover:text-[var(--fg)] cursor-pointer"
+                      >
+                        {t('查看参数', 'Inspect')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={undoAppliedRunParams}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--primary-fg)] transition hover:opacity-90 cursor-pointer"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        {t('撤销', 'Undo')}
+                      </button>
+                    </div>
+                  </div>
                 )}
-              </span>
-              {appliedParamNotice.summary && (
-                <span className="shrink-0 rounded bg-[var(--surface-card)] px-1.5 py-0.2 text-[10px] text-[var(--fg-muted)] tabular-nums">
-                  {appliedParamNotice.summary}
-                </span>
-              )}
-              <span className="hidden md:inline text-[10px] text-[var(--fg-subtle)]">
-                · {t('下次手动改动后自动消失', 'Clears on next manual edit')}
-              </span>
+              </div>
             </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const key = modelTargetKey(appliedParamNotice.target)
-                  if (
-                    drawerChannelFilter !== '__all__' &&
-                    !key.startsWith(`${drawerChannelFilter}::`)
-                  ) {
-                    setDrawerChannelFilter('__all__')
-                  }
-                  setEditingTargetKey(key)
-                }}
-                className="rounded-lg bg-[var(--surface-card)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg-muted)] transition hover:bg-[var(--surface-2)] hover:text-[var(--fg)] cursor-pointer"
-              >
-                {t('查看参数', 'Inspect')}
-              </button>
-              <button
-                type="button"
-                onClick={undoAppliedRunParams}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--primary-fg)] transition hover:opacity-90 cursor-pointer"
-              >
-                <RotateCcw className="h-3 w-3" />
-                {t('撤销', 'Undo')}
-              </button>
-            </div>
-          </div>
-        )}
+          )
+        })()}
 
         {/* 收起态底栏：每个模型自带独立规格摘要胶囊，支持按住左右拖动实时自动排序 */}
         <div className="flex items-center justify-between gap-3">

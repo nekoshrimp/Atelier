@@ -45,9 +45,13 @@ export function AutoExpandPromptTextarea({
   const localRef = useRef<HTMLTextAreaElement | null>(null)
   const mirrorRef = useRef<HTMLDivElement | null>(null)
   const [expanded, setExpanded] = useState(false)
-  const [animateHeight, setAnimateHeight] = useState(false)
+  const [transitionReady, setTransitionReady] = useState(false)
+  const [suppressTransition, setSuppressTransition] = useState(false)
+  const measureRef = useRef<() => void>(() => {})
+  const lastMirrorWidthRef = useRef<number>(0)
   const outsidePointerPendingRef = useRef(false)
   const collapseTimerRef = useRef<number | null>(null)
+  const typingRestoreRafRef = useRef<number | null>(null)
 
   const [metrics, setMetrics] = useState<{
     collapsedHeight: number
@@ -97,6 +101,14 @@ export function AutoExpandPromptTextarea({
     })
   }, [collapsedLines, maxExpandedHeight, value])
 
+  measureRef.current = measure
+
+  // 首帧测量落位后再永久打开 height 过渡，保证无论第几次点击展开/收起都自带完整丝滑动效
+  useEffect(() => {
+    const id = requestAnimationFrame(() => setTransitionReady(true))
+    return () => cancelAnimationFrame(id)
+  }, [])
+
   useLayoutEffect(() => {
     measure()
     if (!expanded && localRef.current) {
@@ -107,21 +119,23 @@ export function AutoExpandPromptTextarea({
   useLayoutEffect(() => {
     const mirror = mirrorRef.current
     if (!mirror || typeof ResizeObserver === 'undefined') return
+    lastMirrorWidthRef.current = mirror.clientWidth
     const ro = new ResizeObserver(() => {
-      setAnimateHeight(false)
-      measure()
+      const nextWidth = mirror.clientWidth
+      if (nextWidth === lastMirrorWidthRef.current) return
+      lastMirrorWidthRef.current = nextWidth
+      measureRef.current()
     })
     ro.observe(mirror)
     const onResize = () => {
-      setAnimateHeight(false)
-      measure()
+      measureRef.current()
     }
     window.addEventListener('resize', onResize)
     return () => {
       ro.disconnect()
       window.removeEventListener('resize', onResize)
     }
-  }, [measure])
+  }, [])
 
   const scheduleCollapse = useCallback(() => {
     if (collapseTimerRef.current !== null) {
@@ -133,7 +147,7 @@ export function AutoExpandPromptTextarea({
       if (el && document.activeElement === el) {
         el.blur()
       }
-      setAnimateHeight(true)
+      setSuppressTransition(false)
       setExpanded(false)
     }, 0)
   }, [])
@@ -143,6 +157,10 @@ export function AutoExpandPromptTextarea({
       if (collapseTimerRef.current !== null) {
         window.clearTimeout(collapseTimerRef.current)
         collapseTimerRef.current = null
+      }
+      if (typingRestoreRafRef.current !== null) {
+        cancelAnimationFrame(typingRestoreRafRef.current)
+        typingRestoreRafRef.current = null
       }
     },
     [],
@@ -179,8 +197,15 @@ export function AutoExpandPromptTextarea({
   }, [expanded, scheduleCollapse])
 
   const handleChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
-    // 打字或粘贴导致换行时关闭过渡，0ms 即时跟手不拖沓
-    setAnimateHeight(false)
+    // 仅在打字换行的当帧临时关闭高度过渡，下一帧立刻恢复，绝不误伤后续收起/展开动效
+    setSuppressTransition(true)
+    if (typingRestoreRafRef.current !== null) {
+      cancelAnimationFrame(typingRestoreRafRef.current)
+    }
+    typingRestoreRafRef.current = requestAnimationFrame(() => {
+      typingRestoreRafRef.current = null
+      setSuppressTransition(false)
+    })
     onChange?.(e)
   }
 
@@ -190,8 +215,7 @@ export function AutoExpandPromptTextarea({
       collapseTimerRef.current = null
     }
     outsidePointerPendingRef.current = false
-    // 与 setExpanded(true) 同批提交，保证第一下点开就能触发完整的 CSS height 过渡动画
-    setAnimateHeight(true)
+    setSuppressTransition(false)
     setExpanded(true)
     onFocus?.(e)
   }
@@ -202,7 +226,7 @@ export function AutoExpandPromptTextarea({
       onBlur?.(e)
       return
     }
-    setAnimateHeight(true)
+    setSuppressTransition(false)
     setExpanded(false)
     onBlur?.(e)
   }
@@ -211,7 +235,7 @@ export function AutoExpandPromptTextarea({
     if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
       e.preventDefault()
       outsidePointerPendingRef.current = false
-      setAnimateHeight(true)
+      setSuppressTransition(false)
       setExpanded(false)
       e.currentTarget.blur()
       return
@@ -250,11 +274,12 @@ export function AutoExpandPromptTextarea({
         style={{
           ...style,
           height: `${targetHeight}px`,
-          transition: animateHeight
-            ? expanded
-              ? 'height 220ms cubic-bezier(0.22, 1, 0.36, 1)'
-              : 'height 185ms cubic-bezier(0.32, 0.72, 0, 1)'
-            : 'none',
+          transition:
+            transitionReady && !suppressTransition
+              ? expanded
+                ? 'height 220ms cubic-bezier(0.22, 1, 0.36, 1)'
+                : 'height 185ms cubic-bezier(0.32, 0.72, 0, 1)'
+              : 'none',
           ...(!expanded && isOverflowing
             ? {
                 maskImage: 'linear-gradient(to bottom, #000 66%, rgba(0, 0, 0, 0.16) 100%)',
