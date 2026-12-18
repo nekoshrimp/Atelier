@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import {
   AlertCircle,
   Check,
+  ChevronsUpDown,
   ChevronUp,
   Code2,
   GripVertical,
@@ -35,7 +36,19 @@ import {
   type ExternalDropTarget,
 } from '@/lib/pointerAssetDrag'
 import { resolveModelDisplayName } from '@/lib/modelNames'
-import { buildModelRankMap } from '@/storage/providers'
+import {
+  computeChannelSwitch,
+  groupModelChoicesByName,
+  moveKeyBlockInOrder,
+  pickTargetForChannelFilter,
+  type ModelChoiceItem,
+  type ModelGroupItem,
+} from '@/lib/modelGroups'
+import {
+  buildModelRankMap,
+  loadPreferredModelChannels,
+  savePreferredModelChannels,
+} from '@/storage/providers'
 import {
   getModelParamSchema,
   sanitizeModelParamsPatch,
@@ -56,12 +69,20 @@ interface BottomDockProps {
   onPreviewAsset: (assetId: string, list: string[]) => void
 }
 
-interface ModelChoiceItem {
-  providerId: string
-  providerName: string
-  model: string
-  displayName: string
-  key: string
+interface ChannelPickerPopoverState {
+  groupKey: string
+  source: 'bar' | 'drawer' | 'header'
+  triggerEl: HTMLElement
+  anchorCenterX: number
+  anchorTop: number
+  anchorBottom: number
+  placement: 'above' | 'below'
+  closing: boolean
+}
+
+interface DragGroupEntry {
+  renderKey: string
+  memberKeys: string[]
 }
 
 export function BottomDock({
@@ -80,6 +101,7 @@ export function BottomDock({
   const jumpSignal = useStudioStore((s) => s.jumpSignal)
 
   const toggleModelTarget = useStudioStore((s) => s.toggleModelTarget)
+  const setSelectedTargets = useStudioStore((s) => s.setSelectedTargets)
   const clearSelectedTargets = useStudioStore((s) => s.clearSelectedTargets)
   const setModelOrder = useStudioStore((s) => s.setModelOrder)
   const getEffectiveModelParams = useStudioStore((s) => s.getEffectiveModelParams)
@@ -100,8 +122,18 @@ export function BottomDock({
   const [editingTargetKey, setEditingTargetKey] = useState<string | null>(null)
   // 记住最近一次打开的模型 key，使抽屉向下推回关闭的过程中内容保持稳定不闪烁
   const [retainedTargetKey, setRetainedTargetKey] = useState<string | null>(null)
-  // 多渠道时抽屉顶部的通道筛选（默认 '__all__' 混排全部通道，支持跨通道自由拖拽排序）
+  // 多渠道时抽屉顶部的通道筛选（默认 '__all__' 混排去重全部模型，支持跨通道自由拖拽排序）
   const [drawerChannelFilter, setDrawerChannelFilter] = useState<string>('__all__')
+  // 多渠道同名模型各自记住的当前激活渠道（本地持久化）
+  const [preferredChannelByGroup, setPreferredChannelByGroup] = useState<Record<string, string>>(
+    () => loadPreferredModelChannels(),
+  )
+  // 同名多渠道胶囊点击渠道名时向上丝滑飞出的渠道切换浮层
+  const [channelPicker, setChannelPicker] = useState<ChannelPickerPopoverState | null>(null)
+  const [channelPopoverLayout, setChannelPopoverLayout] = useState<{
+    left: number
+    caretX: number
+  } | null>(null)
   const [materialDragOver, setMaterialDragOver] = useState(false)
   const [flashedAssetId, setFlashedAssetId] = useState<string | null>(null)
 
@@ -131,6 +163,8 @@ export function BottomDock({
   const bottomBarRef = useRef<HTMLDivElement>(null)
   const capsuleStripRef = useRef<HTMLDivElement>(null)
   const capsuleRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const channelPopoverRef = useRef<HTMLDivElement>(null)
+  const channelPickerCloseTimerRef = useRef<number | null>(null)
 
   const prevBarLeftsRef = useRef<Map<string, number>>(new Map())
   const prevDrawerPosRef = useRef<Map<string, { x: number; y: number }>>(new Map())
@@ -162,6 +196,10 @@ export function BottomDock({
     () => () => {
       recentMaterialClickRef.current = null
       abortMaterialDragRef.current?.()
+      if (channelPickerCloseTimerRef.current !== null) {
+        window.clearTimeout(channelPickerCloseTimerRef.current)
+        channelPickerCloseTimerRef.current = null
+      }
     },
     [],
   )
@@ -177,7 +215,7 @@ export function BottomDock({
     grabOffsetY: number
     active: boolean
     order: string[]
-    visibleKeySet: Set<string>
+    groups: DragGroupEntry[]
     rafId: number | null
   } | null>(null)
 
@@ -197,22 +235,84 @@ export function BottomDock({
 
   const hasMultiProviders = providers.length > 1
 
+  const updatePreferredChannel = useCallback((groupKey: string, choiceKey: string) => {
+    setPreferredChannelByGroup((prev) => {
+      if (prev[groupKey] === choiceKey) return prev
+      const next = { ...prev, [groupKey]: choiceKey }
+      savePreferredModelChannels(next)
+      return next
+    })
+  }, [])
+
+  const closeChannelPicker = useCallback((immediate = false) => {
+    if (channelPickerCloseTimerRef.current !== null) {
+      window.clearTimeout(channelPickerCloseTimerRef.current)
+      channelPickerCloseTimerRef.current = null
+    }
+    if (immediate) {
+      setChannelPicker(null)
+      return
+    }
+    setChannelPicker((prev) => {
+      if (!prev || prev.closing) return prev
+      channelPickerCloseTimerRef.current = window.setTimeout(() => {
+        channelPickerCloseTimerRef.current = null
+        setChannelPicker((cur) => (cur?.closing ? null : cur))
+      }, 140)
+      return { ...prev, closing: true }
+    })
+  }, [])
+
+  const toggleChannelPicker = useCallback(
+    (groupKey: string, source: 'bar' | 'drawer' | 'header', triggerEl: HTMLElement) => {
+      if (channelPickerCloseTimerRef.current !== null) {
+        window.clearTimeout(channelPickerCloseTimerRef.current)
+        channelPickerCloseTimerRef.current = null
+      }
+      setChannelPicker((prev) => {
+        if (prev && !prev.closing && prev.groupKey === groupKey && prev.source === source) {
+          channelPickerCloseTimerRef.current = window.setTimeout(() => {
+            channelPickerCloseTimerRef.current = null
+            setChannelPicker((cur) => (cur?.closing ? null : cur))
+          }, 140)
+          return { ...prev, closing: true }
+        }
+        const rect = triggerEl.getBoundingClientRect()
+        const placement: 'above' | 'below' = rect.top < 150 ? 'below' : 'above'
+        return {
+          groupKey,
+          source,
+          triggerEl,
+          anchorCenterX: rect.left + rect.width / 2,
+          anchorTop: rect.top,
+          anchorBottom: rect.bottom,
+          placement,
+          closing: false,
+        }
+      })
+    },
+    [],
+  )
+
   useEffect(() => {
     if (
       drawerChannelFilter !== '__all__' &&
-      !providers.some((p) => p.id === drawerChannelFilter)
+      !providers.some((p) => p.id === drawerChannelFilter && p.models.length > 0)
     ) {
       setDrawerChannelFilter('__all__')
     }
   }, [providers, drawerChannelFilter])
 
-  // 若用户在底栏点开了某个不在当前筛选通道内的模型，自动切回「全部通道」避免看不到它
+  // 抽屉关闭时立即收起附着在抽屉内部的渠道切换浮层
   useEffect(() => {
-    if (!editingTargetKey || drawerChannelFilter === '__all__') return
-    if (!editingTargetKey.startsWith(`${drawerChannelFilter}::`)) {
-      setDrawerChannelFilter('__all__')
+    if (
+      !drawerOpen &&
+      channelPicker &&
+      (channelPicker.source === 'drawer' || channelPicker.source === 'header')
+    ) {
+      closeChannelPicker(true)
     }
-  }, [editingTargetKey, drawerChannelFilter])
+  }, [drawerOpen, channelPicker, closeChannelPicker])
 
   /**
    * 严格按当前工作区（sessionId）一对一隔离，零跨会话串图。
@@ -271,12 +371,41 @@ export function BottomDock({
       .sort((a, b) => (modelRankMap.get(a.key) ?? 99999) - (modelRankMap.get(b.key) ?? 99999))
   }, [providers, modelRankMap, modelAliases])
 
-  const visibleDrawerChoices = useMemo(() => {
-    if (!hasMultiProviders || drawerChannelFilter === '__all__') return allModelChoices
-    return allModelChoices.filter((c) => c.providerId === drawerChannelFilter)
-  }, [allModelChoices, hasMultiProviders, drawerChannelFilter])
-
   const activeInspectKey = editingTargetKey ?? retainedTargetKey
+
+  // 跨渠道同名模型自动聚合（用于底栏胶囊与抽屉「全部通道」视图，不再重复罗列同名模型）
+  const groupedModelItems = useMemo(
+    () =>
+      groupModelChoicesByName(
+        allModelChoices,
+        selectedTargets,
+        preferredChannelByGroup,
+        activeInspectKey,
+      ),
+    [allModelChoices, selectedTargets, preferredChannelByGroup, activeInspectKey],
+  )
+
+  const visibleDrawerItems = useMemo<ModelGroupItem[]>(() => {
+    if (!hasMultiProviders || drawerChannelFilter === '__all__') {
+      return groupedModelItems
+    }
+    const checkedKeySet = new Set(selectedTargets.map((t) => modelTargetKey(t)))
+    return allModelChoices
+      .filter((c) => c.providerId === drawerChannelFilter)
+      .map((c) => ({
+        groupKey: `channel::${c.key}`,
+        displayName: c.displayName,
+        activeChoice: c,
+        choices: [c],
+        checkedChoices: checkedKeySet.has(c.key) ? [c] : [],
+      }))
+  }, [
+    hasMultiProviders,
+    drawerChannelFilter,
+    groupedModelItems,
+    allModelChoices,
+    selectedTargets,
+  ])
 
   const inspectedChoice = useMemo(() => {
     if (allModelChoices.length === 0) return null
@@ -293,10 +422,26 @@ export function BottomDock({
     )
   }, [activeInspectKey, allModelChoices, selectedTargets])
 
+  const inspectedGroup = useMemo(() => {
+    if (!inspectedChoice) return null
+    return (
+      groupedModelItems.find((g) => g.choices.some((c) => c.key === inspectedChoice.key)) || null
+    )
+  }, [groupedModelItems, inspectedChoice])
+
+  const inspectedDrawerRenderKey = useMemo(() => {
+    if (!inspectedChoice) return ''
+    const matched = visibleDrawerItems.find((item) =>
+      item.choices.some((c) => c.key === inspectedChoice.key),
+    )
+    return matched?.groupKey || ''
+  }, [visibleDrawerItems, inspectedChoice])
+
   const inspectedKey = inspectedChoice?.key || ''
-  const inspectedKeyRef = useRef<string>(inspectedKey)
-  inspectedKeyRef.current = inspectedKey
+  const inspectedDrawerRenderKeyRef = useRef<string>(inspectedDrawerRenderKey)
+  inspectedDrawerRenderKeyRef.current = inspectedDrawerRenderKey
   const prevInspectedKeyRef = useRef<string>(inspectedKey)
+  const prevInspectedRenderKeyRef = useRef<string>(inspectedDrawerRenderKey)
   const hasDrawerChipMeasuredRef = useRef(false)
   const lastDrawerModelListSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 })
   const [drawerChipRect, setDrawerChipRect] = useState<{
@@ -309,7 +454,7 @@ export function BottomDock({
   }>({ x: 0, y: 0, w: 0, h: 0, visible: false, animate: false })
 
   const syncDrawerChipRect = useCallback((requestAnimate: boolean) => {
-    const chip = drawerModelChipRefs.current.get(inspectedKeyRef.current)
+    const chip = drawerModelChipRefs.current.get(inspectedDrawerRenderKeyRef.current)
     if (!chip || chip.offsetWidth === 0) {
       setDrawerChipRect((prev) =>
         prev.visible ? { ...prev, visible: false, animate: false } : prev,
@@ -333,15 +478,20 @@ export function BottomDock({
 
   useLayoutEffect(() => {
     const keyChanged = prevInspectedKeyRef.current !== inspectedKey
+    const renderKeyChanged = prevInspectedRenderKeyRef.current !== inspectedDrawerRenderKey
     prevInspectedKeyRef.current = inspectedKey
+    prevInspectedRenderKeyRef.current = inspectedDrawerRenderKey
     const isDraggingInspectedInDrawer =
-      dragState?.mode === 'drawer' && dragState.key === inspectedKey
+      dragState?.mode === 'drawer' && dragState.key === inspectedDrawerRenderKey
     if (!isDraggingInspectedInDrawer) {
-      syncDrawerChipRect((keyChanged || dragState !== null) && allowInnerPillSlide)
+      syncDrawerChipRect(
+        (keyChanged || renderKeyChanged || dragState !== null) && allowInnerPillSlide,
+      )
     }
   }, [
     inspectedKey,
-    visibleDrawerChoices,
+    inspectedDrawerRenderKey,
+    visibleDrawerItems,
     allowInnerPillSlide,
     dragState,
     syncDrawerChipRect,
@@ -419,19 +569,203 @@ export function BottomDock({
     }
   }, [inspectedSchema, inspectedParams?.extraOptions, t])
 
+  const activeChannelPickerGroup = useMemo(() => {
+    if (!channelPicker) return null
+    const found = groupedModelItems.find((g) => g.groupKey === channelPicker.groupKey) || null
+    return found && found.choices.length > 1 ? found : null
+  }, [channelPicker, groupedModelItems])
+
+  const handleChannelFilterChange = useCallback(
+    (nextFilter: string) => {
+      closeChannelPicker(true)
+      setDrawerChannelFilter(nextFilter)
+      if (editingTargetKey) {
+        const nextInspectKey = pickTargetForChannelFilter({
+          filterProviderId: nextFilter,
+          allChoices: allModelChoices,
+          groupedItems: groupedModelItems,
+          selectedTargets,
+          currentEditingKey: editingTargetKey,
+        })
+        if (nextInspectKey && nextInspectKey !== editingTargetKey) {
+          setEditingTargetKey(nextInspectKey)
+        }
+      }
+    },
+    [
+      closeChannelPicker,
+      editingTargetKey,
+      allModelChoices,
+      groupedModelItems,
+      selectedTargets,
+    ],
+  )
+
+  const handleSwitchGroupChannel = useCallback(
+    (group: ModelGroupItem, nextChoice: ModelChoiceItem, source: 'bar' | 'drawer' | 'header') => {
+      const res = computeChannelSwitch({
+        group,
+        nextChoice,
+        selectedTargets,
+        allOrderedKeys: allModelChoices.map((c) => c.key),
+      })
+
+      updatePreferredChannel(group.groupKey, res.preferredKey)
+      if (res.orderChanged) {
+        setModelOrder(res.nextModelOrder)
+      }
+      if (res.selectionChanged) {
+        setSelectedTargets(res.nextSelectedTargets)
+      }
+
+      const wasInspectingGroup =
+        editingTargetKey !== null && group.choices.some((c) => c.key === editingTargetKey)
+      if (wasInspectingGroup || source === 'header') {
+        setEditingTargetKey(nextChoice.key)
+        if (
+          source === 'header' &&
+          drawerChannelFilter !== '__all__' &&
+          drawerChannelFilter !== nextChoice.providerId
+        ) {
+          setDrawerChannelFilter(nextChoice.providerId)
+        }
+      }
+
+      closeChannelPicker()
+    },
+    [
+      selectedTargets,
+      allModelChoices,
+      updatePreferredChannel,
+      setModelOrder,
+      setSelectedTargets,
+      editingTargetKey,
+      drawerChannelFilter,
+      closeChannelPicker,
+    ],
+  )
+
+  const handleToggleChoiceWithGroupPref = useCallback(
+    (choice: ModelChoiceItem) => {
+      const wasChecked = selectedTargets.some(
+        (t) => t.providerId === choice.providerId && t.model === choice.model,
+      )
+      toggleModelTarget({ providerId: choice.providerId, model: choice.model })
+      // 单渠道视图中新勾选某个多渠道同名模型时，顺手把该渠道设为首选展示渠道
+      if (!wasChecked) {
+        const group = groupedModelItems.find(
+          (g) => g.choices.length > 1 && g.choices.some((c) => c.key === choice.key),
+        )
+        if (group) {
+          updatePreferredChannel(group.groupKey, choice.key)
+        }
+      }
+    },
+    [selectedTargets, toggleModelTarget, groupedModelItems, updatePreferredChannel],
+  )
+
+  // 测量并防溢出对齐渠道切换浮层的横向坐标与底部指示箭头位置
+  useLayoutEffect(() => {
+    if (!channelPicker || !activeChannelPickerGroup) {
+      setChannelPopoverLayout(null)
+      return
+    }
+    const popEl = channelPopoverRef.current
+    const popWidth = popEl?.offsetWidth || 196
+    const margin = 12
+    const rawLeft = channelPicker.anchorCenterX - popWidth / 2
+    const clampedLeft = Math.max(
+      margin,
+      Math.min(rawLeft, window.innerWidth - popWidth - margin),
+    )
+    const caretX = Math.max(
+      16,
+      Math.min(popWidth - 16, channelPicker.anchorCenterX - clampedLeft),
+    )
+    setChannelPopoverLayout({ left: clampedLeft, caretX })
+  }, [channelPicker, activeChannelPickerGroup])
+
+  // 渠道切换浮层的外部点击、Esc 优先收起及滚动/缩放重定位
+  useEffect(() => {
+    if (!channelPicker || channelPicker.closing) return
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (
+        channelPopoverRef.current?.contains(target) ||
+        channelPicker.triggerEl.contains(target)
+      ) {
+        return
+      }
+      closeChannelPicker()
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        closeChannelPicker()
+      }
+    }
+    const syncOrCloseOnViewportChange = (e: Event) => {
+      if (e.type === 'scroll' && channelPopoverRef.current?.contains(e.target as Node)) {
+        return
+      }
+      const trigger = channelPicker.triggerEl
+      if (!trigger.isConnected) {
+        closeChannelPicker(true)
+        return
+      }
+      const rect = trigger.getBoundingClientRect()
+      if (
+        rect.width === 0 ||
+        rect.height === 0 ||
+        rect.right < 0 ||
+        rect.left > window.innerWidth ||
+        rect.bottom < 0 ||
+        rect.top > window.innerHeight
+      ) {
+        closeChannelPicker(true)
+        return
+      }
+      setChannelPicker((prev) => {
+        if (!prev || prev.closing) return prev
+        const placement: 'above' | 'below' = rect.top < 150 ? 'below' : 'above'
+        return {
+          ...prev,
+          anchorCenterX: rect.left + rect.width / 2,
+          anchorTop: rect.top,
+          anchorBottom: rect.bottom,
+          placement,
+        }
+      })
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('resize', syncOrCloseOnViewportChange)
+    window.addEventListener('scroll', syncOrCloseOnViewportChange, true)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('resize', syncOrCloseOnViewportChange)
+      window.removeEventListener('scroll', syncOrCloseOnViewportChange, true)
+    }
+  }, [channelPicker, closeChannelPicker])
+
   useEffect(() => {
     if (!editingTargetKey) return
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node
       if (
         !drawerPanelRef.current?.contains(target) &&
-        !bottomBarRef.current?.contains(target)
+        !bottomBarRef.current?.contains(target) &&
+        !channelPopoverRef.current?.contains(target)
       ) {
         setEditingTargetKey(null)
       }
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setEditingTargetKey(null)
+      if (e.key === 'Escape') {
+        if (channelPicker && !channelPicker.closing) return
+        setEditingTargetKey(null)
+      }
     }
     document.addEventListener('mousedown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
@@ -439,7 +773,7 @@ export function BottomDock({
       document.removeEventListener('mousedown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
     }
-  }, [editingTargetKey])
+  }, [editingTargetKey, channelPicker])
 
   useEffect(() => {
     if (!jumpSignal?.assetId || jumpSignal.layerId) return
@@ -501,29 +835,41 @@ export function BottomDock({
       const draggedLeft = desiredStripX
       const draggedRight = desiredStripX + dragWidth
 
-      const order = sess.order
-      const idx = order.indexOf(sess.key)
+      const groups = sess.groups
+      const idx = groups.findIndex((g) => g.renderKey === sess.key)
       if (idx !== -1) {
         let swapWith = -1
-        if (idx < order.length - 1) {
-          const nextEl = capsuleRefs.current.get(order[idx + 1])
+        let placeAfter = false
+        if (idx < groups.length - 1) {
+          const nextEl = capsuleRefs.current.get(groups[idx + 1].renderKey)
           if (nextEl && draggedRight > nextEl.offsetLeft + nextEl.offsetWidth * 0.5) {
             swapWith = idx + 1
+            placeAfter = true
           }
         }
         if (swapWith === -1 && idx > 0) {
-          const prevEl = capsuleRefs.current.get(order[idx - 1])
+          const prevEl = capsuleRefs.current.get(groups[idx - 1].renderKey)
           if (prevEl && draggedLeft < prevEl.offsetLeft + prevEl.offsetWidth * 0.5) {
             swapWith = idx - 1
+            placeAfter = false
           }
         }
 
         if (swapWith !== -1) {
           snapshotVisualPositionsBeforeSwap(sess.key)
-          const nextOrder = order.slice()
-          const [moved] = nextOrder.splice(idx, 1)
-          nextOrder.splice(swapWith, 0, moved)
+          const movingGroup = groups[idx]
+          const targetGroup = groups[swapWith]
+          const nextOrder = moveKeyBlockInOrder(
+            sess.order,
+            movingGroup.memberKeys,
+            targetGroup.memberKeys,
+            placeAfter,
+          )
+          const nextGroups = groups.slice()
+          const [moved] = nextGroups.splice(idx, 1)
+          nextGroups.splice(swapWith, 0, moved)
           sess.order = nextOrder
+          sess.groups = nextGroups
           setLiveOrder(nextOrder)
           return
         }
@@ -536,7 +882,7 @@ export function BottomDock({
       return
     }
 
-    // mode === 'drawer'：支持多行 flex-wrap 跨行/同行 2D 实时重排
+    // mode === 'drawer'：支持多行 flex-wrap 跨行/同行 2D 实时重排（聚合胶囊与单渠道胶囊统一走块移动）
     const listEl = drawerModelListRef.current
     const dragEl = drawerModelChipRefs.current.get(sess.key)
     if (!listEl || !dragEl) return
@@ -550,17 +896,17 @@ export function BottomDock({
     const dragCenterY = dragTop + dragEl.offsetHeight * 0.5
     const px = sess.currentX - listRect.left
 
-    const visibleKeys = sess.order.filter((k) => sess.visibleKeySet.has(k))
-    const vIdx = visibleKeys.indexOf(sess.key)
+    const visibleGroups = sess.groups
+    const vIdx = visibleGroups.findIndex((g) => g.renderKey === sess.key)
     if (vIdx !== -1) {
       const dragSlotTop = dragEl.offsetTop
       const dragSlotH = dragEl.offsetHeight
-      let targetKey: string | null = null
+      let targetIdx = -1
+      let placeAfter = false
 
       // 1) 同行左右相邻胶囊：不等宽迟滞中线判定（零抖动往返）
-      if (vIdx < visibleKeys.length - 1) {
-        const nextKey = visibleKeys[vIdx + 1]
-        const nextEl = drawerModelChipRefs.current.get(nextKey)
+      if (vIdx < visibleGroups.length - 1) {
+        const nextEl = drawerModelChipRefs.current.get(visibleGroups[vIdx + 1].renderKey)
         if (
           nextEl &&
           Math.abs(nextEl.offsetTop - dragSlotTop) < dragSlotH * 0.5 &&
@@ -568,12 +914,12 @@ export function BottomDock({
             nextEl.offsetHeight * 0.9 &&
           dragRight > nextEl.offsetLeft + nextEl.offsetWidth * 0.5
         ) {
-          targetKey = nextKey
+          targetIdx = vIdx + 1
+          placeAfter = true
         }
       }
-      if (!targetKey && vIdx > 0) {
-        const prevKey = visibleKeys[vIdx - 1]
-        const prevEl = drawerModelChipRefs.current.get(prevKey)
+      if (targetIdx === -1 && vIdx > 0) {
+        const prevEl = drawerModelChipRefs.current.get(visibleGroups[vIdx - 1].renderKey)
         if (
           prevEl &&
           Math.abs(prevEl.offsetTop - dragSlotTop) < dragSlotH * 0.5 &&
@@ -581,16 +927,16 @@ export function BottomDock({
             prevEl.offsetHeight * 0.9 &&
           dragLeft < prevEl.offsetLeft + prevEl.offsetWidth * 0.5
         ) {
-          targetKey = prevKey
+          targetIdx = vIdx - 1
+          placeAfter = false
         }
       }
 
       // 2) 跨行上下移动：当拖拽中心进入另一行某个模型块范围内时直接切入该位置
-      if (!targetKey) {
-        for (let i = 0; i < visibleKeys.length; i++) {
+      if (targetIdx === -1) {
+        for (let i = 0; i < visibleGroups.length; i++) {
           if (i === vIdx) continue
-          const candKey = visibleKeys[i]
-          const candEl = drawerModelChipRefs.current.get(candKey)
+          const candEl = drawerModelChipRefs.current.get(visibleGroups[i].renderKey)
           if (!candEl) continue
           const oTop = candEl.offsetTop
           const oH = candEl.offsetHeight
@@ -603,24 +949,30 @@ export function BottomDock({
             px >= oLeft &&
             px <= oLeft + oW
           ) {
-            targetKey = candKey
+            targetIdx = i
+            placeAfter = i > vIdx
             break
           }
         }
       }
 
-      if (targetKey) {
-        const fromGlobal = sess.order.indexOf(sess.key)
-        const toGlobal = sess.order.indexOf(targetKey)
-        if (fromGlobal !== -1 && toGlobal !== -1 && fromGlobal !== toGlobal) {
-          snapshotVisualPositionsBeforeSwap(sess.key)
-          const nextOrder = sess.order.slice()
-          const [moved] = nextOrder.splice(fromGlobal, 1)
-          nextOrder.splice(toGlobal, 0, moved)
-          sess.order = nextOrder
-          setLiveOrder(nextOrder)
-          return
-        }
+      if (targetIdx !== -1 && targetIdx !== vIdx) {
+        snapshotVisualPositionsBeforeSwap(sess.key)
+        const movingGroup = visibleGroups[vIdx]
+        const targetGroup = visibleGroups[targetIdx]
+        const nextOrder = moveKeyBlockInOrder(
+          sess.order,
+          movingGroup.memberKeys,
+          targetGroup.memberKeys,
+          placeAfter,
+        )
+        const nextGroups = visibleGroups.slice()
+        const [moved] = nextGroups.splice(vIdx, 1)
+        nextGroups.splice(targetIdx, 0, moved)
+        sess.order = nextOrder
+        sess.groups = nextGroups
+        setLiveOrder(nextOrder)
+        return
       }
     }
 
@@ -708,15 +1060,18 @@ export function BottomDock({
     mode: 'bar' | 'drawer',
     e: React.PointerEvent<HTMLDivElement>,
   ) => {
-    const activeChoices = mode === 'drawer' ? visibleDrawerChoices : allModelChoices
-    if (e.button !== 0 || activeChoices.length <= 1) return
+    const activeItems = mode === 'drawer' ? visibleDrawerItems : groupedModelItems
+    if (e.button !== 0 || activeItems.length <= 1) return
     const el =
       mode === 'drawer' ? drawerModelChipRefs.current.get(key) : capsuleRefs.current.get(key)
     if (!el) return
 
     const rect = el.getBoundingClientRect()
     const initialOrder = allModelChoices.map((c) => c.key)
-    const visibleKeySet = new Set(activeChoices.map((c) => c.key))
+    const groups: DragGroupEntry[] = activeItems.map((item) => ({
+      renderKey: item.groupKey,
+      memberKeys: item.choices.map((c) => c.key),
+    }))
     const isTouch = e.pointerType === 'touch'
 
     dragSessionRef.current = {
@@ -730,7 +1085,7 @@ export function BottomDock({
       grabOffsetY: e.clientY - rect.top,
       active: false,
       order: initialOrder,
-      visibleKeySet,
+      groups,
       rafId: null,
     }
 
@@ -774,6 +1129,7 @@ export function BottomDock({
 
         cur.active = true
         justDraggedRef.current = true
+        closeChannelPicker(true)
         setDragState({ key: cur.key, mode: cur.mode })
         setLiveOrder(cur.order)
         document.body.style.userSelect = 'none'
@@ -951,6 +1307,7 @@ export function BottomDock({
   }
 
   const openPopoverFor = (targetKey?: string) => {
+    closeChannelPicker(true)
     if (targetKey && editingTargetKey === targetKey) {
       setEditingTargetKey(null)
       return
@@ -959,6 +1316,13 @@ export function BottomDock({
       targetKey ||
       (selectedTargets[0] ? modelTargetKey(selectedTargets[0]) : allModelChoices[0]?.key) ||
       '__picker__'
+    if (
+      targetKey &&
+      drawerChannelFilter !== '__all__' &&
+      !targetKey.startsWith(`${drawerChannelFilter}::`)
+    ) {
+      setDrawerChannelFilter('__all__')
+    }
     setEditingTargetKey(editingTargetKey && !targetKey ? null : fallback)
   }
 
@@ -1484,7 +1848,7 @@ export function BottomDock({
   }
 
   const isDraggingInspectedInDrawer =
-    dragState?.mode === 'drawer' && dragState.key === inspectedKey
+    dragState?.mode === 'drawer' && dragState.key === inspectedDrawerRenderKey
 
   return (
     <div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)]">
@@ -1704,7 +2068,7 @@ export function BottomDock({
                 </div>
               </div>
 
-              {/* 多渠道时提供通道快速筛选胶囊（默认「全部通道」混排，支持跨通道自由拖拽排序） */}
+              {/* 多渠道时提供通道快速筛选胶囊（默认「全部通道」跨渠道去重混排，支持自由拖拽排序与点渠道名换通道） */}
               {hasMultiProviders && (
                 <div className="mb-2.5 flex flex-wrap items-center gap-2">
                   <span className="text-[11px] font-medium text-[var(--fg-subtle)]">
@@ -1714,15 +2078,22 @@ export function BottomDock({
                     variant="track"
                     animateChanges={allowInnerPillSlide}
                     value={drawerChannelFilter}
-                    onChange={setDrawerChannelFilter}
+                    onChange={handleChannelFilterChange}
                     options={[
                       {
                         value: '__all__',
+                        title:
+                          groupedModelItems.length < allModelChoices.length
+                            ? t(
+                                `共 ${groupedModelItems.length} 个模型（同名多通道已聚合，总计 ${allModelChoices.length} 项通道配置）`,
+                                `${groupedModelItems.length} unique models (${allModelChoices.length} channel entries total)`,
+                              )
+                            : undefined,
                         label: (
                           <>
                             <span>{t('全部通道', 'All')}</span>
                             <span className="text-[10px] opacity-65 tabular-nums">
-                              {allModelChoices.length}
+                              {groupedModelItems.length}
                             </span>
                           </>
                         ),
@@ -1745,7 +2116,7 @@ export function BottomDock({
                 </div>
               )}
 
-              {/* 展开态模型列表：与底栏完全同步的统一顺序，支持按住 2D 跨行拖拽实时自动排序 + 滑行高亮框 */}
+              {/* 展开态模型列表：与底栏完全同步的去重顺序，支持 2D 拖拽排序 + 滑行高亮框 + 点击多渠道标签向上飞出换通道 */}
               <div
                 ref={drawerModelListRef}
                 onClickCapture={(e) => {
@@ -1772,23 +2143,29 @@ export function BottomDock({
                   }}
                 />
 
-                {visibleDrawerChoices.map((choice) => {
-                  const isChecked = selectedTargets.some(
-                    (t) => t.providerId === choice.providerId && t.model === choice.model,
-                  )
-                  const isEditingThis = inspectedChoice?.key === choice.key
+                {visibleDrawerItems.map((item) => {
+                  const choice = item.activeChoice
+                  const isChecked = item.checkedChoices.length > 0
+                  const extraCheckedCount = Math.max(0, item.checkedChoices.length - 1)
+                  const isMultiChannel = item.choices.length > 1
+                  const isEditingThis = inspectedDrawerRenderKey === item.groupKey
                   const isDraggingThis =
-                    dragState?.mode === 'drawer' && dragState.key === choice.key
+                    dragState?.mode === 'drawer' && dragState.key === item.groupKey
                   const showProviderBadge = hasMultiProviders && drawerChannelFilter === '__all__'
+                  const isPickerOpenHere =
+                    !!channelPicker &&
+                    !channelPicker.closing &&
+                    channelPicker.source === 'drawer' &&
+                    channelPicker.groupKey === item.groupKey
 
                   return (
                     <div
-                      key={choice.key}
+                      key={item.groupKey}
                       ref={(node) => {
-                        if (node) drawerModelChipRefs.current.set(choice.key, node)
-                        else drawerModelChipRefs.current.delete(choice.key)
+                        if (node) drawerModelChipRefs.current.set(item.groupKey, node)
+                        else drawerModelChipRefs.current.delete(item.groupKey)
                       }}
-                      onPointerDown={(e) => startModelPointerDrag(choice.key, 'drawer', e)}
+                      onPointerDown={(e) => startModelPointerDrag(item.groupKey, 'drawer', e)}
                       className={`group/dchip relative inline-flex items-center overflow-hidden rounded-xl border text-xs transition-colors duration-150 ${
                         isDraggingThis
                           ? 'z-30 border-transparent bg-[var(--surface-2)] text-[var(--fg)] ring-1.5 ring-[var(--primary)] shadow-[var(--shadow-pop)] cursor-grabbing'
@@ -1797,7 +2174,7 @@ export function BottomDock({
                             : isChecked
                               ? 'z-10 border-[var(--border-strong)] bg-[var(--surface-note)]/75 text-[var(--fg)]'
                               : 'z-10 border-[var(--border)] bg-transparent text-[var(--fg-muted)] hover:text-[var(--fg)]'
-                      } ${visibleDrawerChoices.length > 1 && !isDraggingThis ? 'cursor-grab' : ''}`}
+                      } ${visibleDrawerItems.length > 1 && !isDraggingThis ? 'cursor-grab' : ''}`}
                     >
                       <button
                         type="button"
@@ -1806,12 +2183,7 @@ export function BottomDock({
                             ? t('取消勾选此模型 · 按住可拖动排序', 'Unselect model · Hold & drag to reorder')
                             : t('勾选参与同层并发出图 · 按住可拖动排序', 'Select for concurrent generation · Hold & drag to reorder')
                         }
-                        onClick={() =>
-                          toggleModelTarget({
-                            providerId: choice.providerId,
-                            model: choice.model,
-                          })
-                        }
+                        onClick={() => handleToggleChoiceWithGroupPref(choice)}
                         className={`flex h-7 w-7 items-center justify-center border-r border-[var(--border)] transition-colors duration-150 ${
                           isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
                         } ${
@@ -1823,30 +2195,75 @@ export function BottomDock({
                         {isChecked ? (
                           <Check className="h-3 w-3" />
                         ) : (
-                          visibleDrawerChoices.length > 1 && (
+                          visibleDrawerItems.length > 1 && (
                             <GripVertical className="h-3 w-3 opacity-35 group-hover/dchip:opacity-75" />
                           )
                         )}
                       </button>
 
-                      <button
-                        type="button"
-                        title={t(
-                          `原始模型 ID：${choice.model}（${choice.providerName} · 点击配置参数，按住可拖动排序）`,
-                          `Raw ID: ${choice.model} (${choice.providerName} · Click to configure, hold & drag to reorder)`,
-                        )}
-                        onClick={() => setEditingTargetKey(choice.key)}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-medium ${
-                          isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
-                        }`}
-                      >
-                        {showProviderBadge && (
-                          <span className="rounded bg-[var(--surface-card)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--fg-subtle)]">
-                            {choice.providerName}
-                          </span>
-                        )}
-                        <span>{choice.displayName}</span>
-                      </button>
+                      {showProviderBadge && isMultiChannel ? (
+                        <div className="inline-flex items-center">
+                          <button
+                            type="button"
+                            data-channel-picker="true"
+                            aria-haspopup="listbox"
+                            aria-expanded={isPickerOpenHere}
+                            title={t(
+                              `当前通道：${choice.providerName}（共 ${item.choices.length} 个通道可用 · 点击切换通道）`,
+                              `Channel: ${choice.providerName} (${item.choices.length} channels available · Click to switch)`,
+                            )}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              toggleChannelPicker(item.groupKey, 'drawer', e.currentTarget)
+                            }}
+                            className={`ml-2 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition ${
+                              isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
+                            } ${
+                              isPickerOpenHere
+                                ? 'bg-[var(--primary)] text-[var(--primary-fg)] ring-1 ring-[var(--primary)]'
+                                : 'bg-[var(--surface-card)] text-[var(--fg-muted)] ring-1 ring-[var(--border)] hover:ring-[var(--border-strong)] hover:text-[var(--fg)]'
+                            }`}
+                          >
+                            <span className="max-w-[78px] truncate">{choice.providerName}</span>
+                            {extraCheckedCount > 0 && (
+                              <span className="tabular-nums opacity-75">+{extraCheckedCount}</span>
+                            )}
+                            <ChevronsUpDown className="h-2.5 w-2.5 shrink-0 opacity-70" />
+                          </button>
+                          <button
+                            type="button"
+                            title={t(
+                              `原始模型 ID：${choice.model}（${choice.providerName} · 点击配置参数，按住可拖动排序）`,
+                              `Raw ID: ${choice.model} (${choice.providerName} · Click to configure, hold & drag to reorder)`,
+                            )}
+                            onClick={() => setEditingTargetKey(choice.key)}
+                            className={`inline-flex items-center pl-1.5 pr-2.5 py-1 font-medium ${
+                              isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
+                            }`}
+                          >
+                            <span>{choice.displayName}</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          title={t(
+                            `原始模型 ID：${choice.model}（${choice.providerName} · 点击配置参数，按住可拖动排序）`,
+                            `Raw ID: ${choice.model} (${choice.providerName} · Click to configure, hold & drag to reorder)`,
+                          )}
+                          onClick={() => setEditingTargetKey(choice.key)}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-medium ${
+                            isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
+                          }`}
+                        >
+                          {showProviderBadge && (
+                            <span className="rounded bg-[var(--surface-card)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--fg-subtle)]">
+                              {choice.providerName}
+                            </span>
+                          )}
+                          <span>{choice.displayName}</span>
+                        </button>
+                      )}
                     </div>
                   )
                 })}
@@ -1857,11 +2274,47 @@ export function BottomDock({
                 <div className="rounded-2xl bg-[var(--surface-note)] p-4 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2 min-w-0">
-                      {hasMultiProviders && (
-                        <span className="rounded-md bg-[var(--surface-card)] px-2 py-0.5 text-[10px] font-medium text-[var(--fg-muted)]">
-                          {inspectedChoice.providerName}
-                        </span>
-                      )}
+                      {hasMultiProviders &&
+                        (inspectedGroup && inspectedGroup.choices.length > 1 ? (
+                          <button
+                            type="button"
+                            data-channel-picker="true"
+                            aria-haspopup="listbox"
+                            aria-expanded={
+                              !!channelPicker &&
+                              !channelPicker.closing &&
+                              channelPicker.source === 'header' &&
+                              channelPicker.groupKey === inspectedGroup.groupKey
+                            }
+                            title={t(
+                              `点击切换 ${inspectedChoice.displayName} 的请求通道（共 ${inspectedGroup.choices.length} 个可用）`,
+                              `Switch channel for ${inspectedChoice.displayName} (${inspectedGroup.choices.length} available)`,
+                            )}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              toggleChannelPicker(
+                                inspectedGroup.groupKey,
+                                'header',
+                                e.currentTarget,
+                              )
+                            }}
+                            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium transition cursor-pointer ${
+                              channelPicker &&
+                              !channelPicker.closing &&
+                              channelPicker.source === 'header' &&
+                              channelPicker.groupKey === inspectedGroup.groupKey
+                                ? 'bg-[var(--primary)] text-[var(--primary-fg)] ring-1 ring-[var(--primary)]'
+                                : 'bg-[var(--surface-card)] text-[var(--fg-muted)] ring-1 ring-[var(--border)] hover:ring-[var(--border-strong)] hover:text-[var(--fg)]'
+                            }`}
+                          >
+                            <span>{inspectedChoice.providerName}</span>
+                            <ChevronsUpDown className="h-2.5 w-2.5 shrink-0 opacity-70" />
+                          </button>
+                        ) : (
+                          <span className="rounded-md bg-[var(--surface-card)] px-2 py-0.5 text-[10px] font-medium text-[var(--fg-muted)]">
+                            {inspectedChoice.providerName}
+                          </span>
+                        ))}
                       <span className="text-xs font-semibold text-[var(--fg)]">
                         {inspectedChoice.displayName}
                       </span>
@@ -2189,28 +2642,48 @@ export function BottomDock({
                 {t('先配置接口通道与模型', 'Configure API Channels & Models')}
               </button>
             ) : (
-              allModelChoices.map((choice) => {
+              groupedModelItems.map((item) => {
+                const choice = item.activeChoice
                 const target = { providerId: choice.providerId, model: choice.model }
-                const active = selectedTargets.some(
-                  (tgt) => tgt.providerId === choice.providerId && tgt.model === choice.model,
-                )
+                const active = item.checkedChoices.length > 0
+                const extraCheckedCount = Math.max(0, item.checkedChoices.length - 1)
+                const isMultiChannel = item.choices.length > 1
                 const provider = providers.find((p) => p.id === choice.providerId) || null
                 const schema = getModelParamSchema(provider, choice.model)
                 void modelParamsByTarget
                 void locale
                 const p = getEffectiveModelParams(target)
                 const summary = summarizeModelParams(schema, p)
-                const isOpen = editingTargetKey === choice.key
-                const isDraggingThis = dragState?.mode === 'bar' && dragState.key === choice.key
+                const isOpen =
+                  editingTargetKey !== null &&
+                  item.choices.some((c) => c.key === editingTargetKey)
+                const isDraggingThis =
+                  dragState?.mode === 'bar' && dragState.key === item.groupKey
+                const isPickerOpenHere =
+                  !!channelPicker &&
+                  !channelPicker.closing &&
+                  channelPicker.source === 'bar' &&
+                  channelPicker.groupKey === item.groupKey
+                const toggleTitle =
+                  groupedModelItems.length > 1
+                    ? t(
+                        `${choice.displayName} (${choice.model}) · ${active ? '点击取消选择' : '点击勾选出图'} · 按住左右拖动排序 (${choice.providerName})`,
+                        `${choice.displayName} (${choice.model}) · ${active ? 'Click to unselect' : 'Click to select'} · Hold & drag to reorder (${choice.providerName})`,
+                      )
+                    : t(
+                        `${choice.displayName} (${choice.model}) · ${active ? '点击取消选择' : '点击勾选出图'}`,
+                        `${choice.displayName} (${choice.model}) · ${active ? 'Click to unselect' : 'Click to select'}`,
+                      )
+                const hasLeftPrefixIcons = groupedModelItems.length > 1 || active
 
                 return (
                   <div
-                    key={choice.key}
+                    key={item.groupKey}
                     ref={(node) => {
-                      if (node) capsuleRefs.current.set(choice.key, node)
-                      else capsuleRefs.current.delete(choice.key)
+                      if (node) capsuleRefs.current.set(item.groupKey, node)
+                      else capsuleRefs.current.delete(item.groupKey)
                     }}
-                    onPointerDown={(e) => startModelPointerDrag(choice.key, 'bar', e)}
+                    onPointerDown={(e) => startModelPointerDrag(item.groupKey, 'bar', e)}
                     className={`group/cap inline-flex shrink-0 items-center overflow-hidden rounded-xl transition-colors duration-150 ${
                       active
                         ? 'bg-[var(--primary)] text-[var(--primary-fg)] shadow-2xs'
@@ -2218,52 +2691,109 @@ export function BottomDock({
                     } ${
                       isDraggingThis
                         ? 'relative z-30 shadow-[var(--shadow-pop)] ring-1 ring-[var(--border-strong)] cursor-grabbing'
-                        : allModelChoices.length > 1
+                        : groupedModelItems.length > 1
                           ? 'cursor-grab'
                           : ''
                     }`}
                   >
-                    <button
-                      type="button"
-                      title={
-                        allModelChoices.length > 1
-                          ? t(
-                              `${choice.displayName} (${choice.model}) · ${active ? '点击取消选择' : '点击勾选出图'} · 按住左右拖动排序 (${choice.providerName})`,
-                              `${choice.displayName} (${choice.model}) · ${active ? 'Click to unselect' : 'Click to select'} · Hold & drag to reorder (${choice.providerName})`,
-                            )
-                          : t(
-                              `${choice.displayName} (${choice.model}) · ${active ? '点击取消选择' : '点击勾选出图'}`,
-                              `${choice.displayName} (${choice.model}) · ${active ? 'Click to unselect' : 'Click to select'}`,
-                            )
-                      }
-                      onClick={() => toggleModelTarget(target)}
-                      className={`flex items-center gap-1.5 pl-2 pr-2.5 py-1.5 text-xs font-medium ${
-                        isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
-                      }`}
-                    >
-                      {allModelChoices.length > 1 && (
-                        <GripVertical
-                          className={`h-3 w-3 shrink-0 transition-opacity ${
-                            isDraggingThis
-                              ? 'opacity-90'
-                              : 'opacity-35 group-hover/cap:opacity-75'
-                          }`}
-                        />
-                      )}
-                      {active && <Check className="h-3 w-3 shrink-0 opacity-85" />}
-                      {hasMultiProviders && (
-                        <span
-                          className={`max-w-[72px] truncate rounded px-1 py-0.2 text-[10px] font-normal ${
+                    {hasMultiProviders && isMultiChannel ? (
+                      <div className="flex items-center">
+                        {hasLeftPrefixIcons && (
+                          <button
+                            type="button"
+                            title={toggleTitle}
+                            onClick={() => handleToggleChoiceWithGroupPref(choice)}
+                            className={`flex items-center gap-1.5 pl-2 pr-1.5 py-1.5 text-xs font-medium ${
+                              isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
+                            }`}
+                          >
+                            {groupedModelItems.length > 1 && (
+                              <GripVertical
+                                className={`h-3 w-3 shrink-0 transition-opacity ${
+                                  isDraggingThis
+                                    ? 'opacity-90'
+                                    : 'opacity-35 group-hover/cap:opacity-75'
+                                }`}
+                              />
+                            )}
+                            {active && <Check className="h-3 w-3 shrink-0 opacity-85" />}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          data-channel-picker="true"
+                          aria-haspopup="listbox"
+                          aria-expanded={isPickerOpenHere}
+                          title={t(
+                            `当前通道：${choice.providerName}（共 ${item.choices.length} 个通道可用 · 点击切换通道）`,
+                            `Channel: ${choice.providerName} (${item.choices.length} channels available · Click to switch)`,
+                          )}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            toggleChannelPicker(item.groupKey, 'bar', e.currentTarget)
+                          }}
+                          className={`${hasLeftPrefixIcons ? '' : 'ml-2'} inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                            isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
+                          } ${
                             active
-                              ? 'bg-current/14 opacity-90'
-                              : 'bg-[var(--surface-card)] text-[var(--fg-subtle)]'
+                              ? isPickerOpenHere
+                                ? 'bg-current/28 opacity-100 ring-1 ring-current/40'
+                                : 'bg-current/16 opacity-95 hover:bg-current/24 hover:opacity-100'
+                              : isPickerOpenHere
+                                ? 'bg-[var(--primary)] text-[var(--primary-fg)] ring-1 ring-[var(--primary)]'
+                                : 'bg-[var(--surface-card)] text-[var(--fg-muted)] ring-1 ring-[var(--border)] hover:ring-[var(--border-strong)] hover:text-[var(--fg)]'
                           }`}
                         >
-                          {choice.providerName}
-                        </span>
-                      )}
-                      <span className="max-w-[140px] truncate">{choice.displayName}</span>
-                    </button>
+                          <span className="max-w-[72px] truncate">{choice.providerName}</span>
+                          {extraCheckedCount > 0 && (
+                            <span className="tabular-nums opacity-80">+{extraCheckedCount}</span>
+                          )}
+                          <ChevronsUpDown className="h-2.5 w-2.5 shrink-0 opacity-75" />
+                        </button>
+                        <button
+                          type="button"
+                          title={toggleTitle}
+                          onClick={() => handleToggleChoiceWithGroupPref(choice)}
+                          className={`flex items-center pl-1.5 pr-2.5 py-1.5 text-xs font-medium ${
+                            isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
+                          }`}
+                        >
+                          <span className="max-w-[140px] truncate">{choice.displayName}</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        title={toggleTitle}
+                        onClick={() => handleToggleChoiceWithGroupPref(choice)}
+                        className={`flex items-center gap-1.5 pl-2 pr-2.5 py-1.5 text-xs font-medium ${
+                          isDraggingThis ? 'cursor-grabbing' : 'cursor-pointer'
+                        }`}
+                      >
+                        {groupedModelItems.length > 1 && (
+                          <GripVertical
+                            className={`h-3 w-3 shrink-0 transition-opacity ${
+                              isDraggingThis
+                                ? 'opacity-90'
+                                : 'opacity-35 group-hover/cap:opacity-75'
+                            }`}
+                          />
+                        )}
+                        {active && <Check className="h-3 w-3 shrink-0 opacity-85" />}
+                        {hasMultiProviders && (
+                          <span
+                            className={`max-w-[72px] truncate rounded px-1 py-0.2 text-[10px] font-normal ${
+                              active
+                                ? 'bg-current/14 opacity-90'
+                                : 'bg-[var(--surface-card)] text-[var(--fg-subtle)]'
+                            }`}
+                          >
+                            {choice.providerName}
+                          </span>
+                        )}
+                        <span className="max-w-[140px] truncate">{choice.displayName}</span>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -2324,6 +2854,111 @@ export function BottomDock({
           )}
         </div>
       </div>
+
+      {/* 同名多渠道模型：点击渠道名向上丝滑飞出的渠道切换浮层（Portal 到 body 避免被抽屉/胶囊条 overflow 裁切） */}
+      {channelPicker &&
+        activeChannelPickerGroup &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const group = activeChannelPickerGroup
+            const isAbove = channelPicker.placement === 'above'
+            const hasDifferentRawIds = new Set(group.choices.map((c) => c.model)).size > 1
+            const fallbackLeft = Math.max(
+              12,
+              Math.min(channelPicker.anchorCenterX - 96, window.innerWidth - 208),
+            )
+            const left = channelPopoverLayout?.left ?? fallbackLeft
+            const caretX = channelPopoverLayout?.caretX ?? Math.max(16, channelPicker.anchorCenterX - left)
+            const animClass = isAbove
+              ? channelPicker.closing
+                ? 'channel-fly-up-out'
+                : 'channel-fly-up-in'
+              : channelPicker.closing
+                ? 'channel-fly-down-out'
+                : 'channel-fly-down-in'
+            const currentActiveKey =
+              channelPicker.source === 'header' && inspectedChoice
+                ? inspectedChoice.key
+                : group.activeChoice.key
+
+            return (
+              <div
+                ref={channelPopoverRef}
+                role="listbox"
+                data-channel-picker="true"
+                aria-label={t(
+                  `切换 ${group.displayName} 通道`,
+                  `Switch channel for ${group.displayName}`,
+                )}
+                style={{
+                  left: `${left}px`,
+                  ...(isAbove
+                    ? { bottom: `${Math.max(12, window.innerHeight - channelPicker.anchorTop + 9)}px` }
+                    : { top: `${channelPicker.anchorBottom + 9}px` }),
+                }}
+                className={`fixed z-[90] min-w-[184px] max-w-[272px] rounded-xl border border-[var(--border-strong)] bg-[var(--elevated)] p-1.5 shadow-[var(--shadow-pop)] will-change-transform ${animClass}`}
+              >
+                <div className="flex items-center justify-between gap-2 px-2 pt-0.5 pb-1 text-[10px] font-medium text-[var(--fg-subtle)]">
+                  <span className="truncate">{t('切换通道', 'Switch Channel')}</span>
+                  <span className="shrink-0 tabular-nums opacity-75">{group.choices.length}</span>
+                </div>
+
+                <div className="max-h-[240px] space-y-0.5 overflow-y-auto">
+                  {group.choices.map((c) => {
+                    const isActive = c.key === currentActiveKey
+                    const isChecked = selectedTargets.some(
+                      (tgt) => tgt.providerId === c.providerId && tgt.model === c.model,
+                    )
+                    return (
+                      <button
+                        key={c.key}
+                        type="button"
+                        role="option"
+                        aria-selected={isActive}
+                        onClick={() => handleSwitchGroupChannel(group, c, channelPicker.source)}
+                        className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                          isActive
+                            ? 'bg-[var(--surface-2)] font-medium text-[var(--fg)]'
+                            : 'text-[var(--fg-muted)] hover:bg-[var(--surface-note)] hover:text-[var(--fg)]'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate">{c.providerName}</span>
+                            {!isActive && isChecked && (
+                              <span className="shrink-0 rounded bg-[var(--surface-2)] px-1 py-0.2 text-[9.5px] font-normal text-[var(--fg-subtle)]">
+                                {t('已选', 'On')}
+                              </span>
+                            )}
+                          </div>
+                          {hasDifferentRawIds && (
+                            <div className="mt-0.5 truncate font-mono text-[10px] font-normal text-[var(--fg-subtle)]">
+                              {c.model}
+                            </div>
+                          )}
+                        </div>
+                        {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--fg)]" />}
+                      </button>
+                    )
+                  })}
+                </div>
+
+                {/* 指向渠道胶囊的微小指示尖角 */}
+                <span
+                  aria-hidden="true"
+                  style={{ left: `${caretX}px` }}
+                  className={`pointer-events-none absolute h-2.5 w-2.5 -translate-x-1/2 rotate-45 bg-[var(--elevated)] ${
+                    isAbove
+                      ? '-bottom-[5px] border-r border-b border-[var(--border-strong)]'
+                      : '-top-[5px] border-t border-l border-[var(--border-strong)]'
+                  }`}
+                />
+              </div>
+            )
+          })(),
+          document.body,
+        )}
     </div>
   )
 }

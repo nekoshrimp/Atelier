@@ -15,6 +15,7 @@ export const SELECTED_TARGETS_KEY = 'atelier.selectedTargets.v1'
 export const MODEL_PARAMS_KEY = 'atelier.modelParams.v1'
 export const MODEL_ORDER_KEY = 'atelier.modelOrder.v1'
 export const MODEL_ALIASES_KEY = 'atelier.modelAliases.v1'
+export const PREFERRED_MODEL_CHANNELS_KEY = 'atelier.preferredModelChannels.v1'
 
 export const DEFAULT_TIMEOUT_MS = 180000
 export const MIN_TIMEOUT_MS = 30000
@@ -431,6 +432,30 @@ export function loadModelAliases(): Record<string, string> {
 export function saveModelAliases(aliases: Record<string, string>): void {
   if (typeof localStorage === 'undefined') return
   localStorage.setItem(MODEL_ALIASES_KEY, JSON.stringify(aliases))
+}
+
+export function loadPreferredModelChannels(): Record<string, string> {
+  if (typeof localStorage === 'undefined') return {}
+  try {
+    const raw = localStorage.getItem(PREFERRED_MODEL_CHANNELS_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed)) {
+      const cleanKey = String(k || '').trim()
+      const cleanVal = String(v || '').trim()
+      if (cleanKey && cleanVal) out[cleanKey] = cleanVal
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function savePreferredModelChannels(map: Record<string, string>): void {
+  if (typeof localStorage === 'undefined') return
+  localStorage.setItem(PREFERRED_MODEL_CHANNELS_KEY, JSON.stringify(map))
 }
 
 export function buildModelRankMap(

@@ -137,6 +137,70 @@ body,
   animation: atelierSessionExit 200ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
 }
 
+@keyframes channelFlyUpIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.93);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes channelFlyUpOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.95);
+  }
+}
+
+@keyframes channelFlyDownIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.93);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes channelFlyDownOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0) scale(0.95);
+  }
+}
+
+.channel-fly-up-in {
+  transform-origin: bottom center;
+  animation: channelFlyUpIn 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.channel-fly-up-out {
+  transform-origin: bottom center;
+  animation: channelFlyUpOut 135ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+}
+
+.channel-fly-down-in {
+  transform-origin: top center;
+  animation: channelFlyDownIn 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.channel-fly-down-out {
+  transform-origin: top center;
+  animation: channelFlyDownOut 135ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }

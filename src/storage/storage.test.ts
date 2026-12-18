@@ -17,10 +17,12 @@ import {
 import { createSession, ensureInitialSessions, listSessions, saveSessionOrder } from './sessions'
 import {
   loadModelOrder,
+  loadPreferredModelChannels,
   loadProviders,
   loadSelectedTargets,
   PROVIDER_QUICK_TEMPLATES,
   saveModelOrder,
+  savePreferredModelChannels,
   saveSelectedTargets,
   sortTargetsByModelOrder,
   upsertProvider,
@@ -33,6 +35,13 @@ import {
   deriveSessionLayers,
 } from '@/lib/layers'
 import { formatAutoModelShortName, formatCompareItemLabel, resolveModelDisplayName } from '@/lib/modelNames'
+import {
+  computeChannelSwitch,
+  groupModelChoicesByName,
+  moveKeyBlockInOrder,
+  pickTargetForChannelFilter,
+  type ModelChoiceItem,
+} from '@/lib/modelGroups'
 import { getModelParamSchema } from '@/protocols'
 import { useStudioStore } from '@/store/useStudioStore'
 import type { AssetMeta, GenerationRecord, LayerRecord } from '@/types/studio'
@@ -666,5 +675,128 @@ describe('clean atelier-studio v1 storage, layer model, and backup engine', () =
     useStudioStore.getState().reorderDraftRefs(s1.id, [r3.id, r1.id, r2.id])
     expect(useStudioStore.getState().draftsBySession[s1.id]?.refImageIds).toEqual([r3.id, r1.id, r2.id])
     expect(useStudioStore.getState().draftsBySession[s1.id]?.markupAssetId).toBeNull()
+  })
+
+  it('跨渠道同名模型自动去重聚合、筛选切通道不回弹、向上浮层一键换通道且零跳位', () => {
+    const choices: ModelChoiceItem[] = [
+      {
+        providerId: 'p_or',
+        providerName: 'openrouter',
+        model: 'openai/gpt-image-2.6-sunburst',
+        displayName: 'GPT Image 2.6 Sunburst',
+        key: 'p_or::openai/gpt-image-2.6-sunburst',
+      },
+      {
+        providerId: 'p_or',
+        providerName: 'openrouter',
+        model: 'google/gemini-nano-banana-3',
+        displayName: 'Gemini Nano Banana 3',
+        key: 'p_or::google/gemini-nano-banana-3',
+      },
+      {
+        providerId: 'p_cors',
+        providerName: 'CORS',
+        model: 'gpt-image-2.6-sunburst',
+        displayName: 'GPT Image 2.6 Sunburst',
+        key: 'p_cors::gpt-image-2.6-sunburst',
+      },
+      // 同一渠道内若出现两个解析为相同简称的不同模型 ID，不互相吞并
+      {
+        providerId: 'p_or',
+        providerName: 'openrouter',
+        model: 'openai/gpt-image-2.6-sunburst-20261201',
+        displayName: 'GPT Image 2.6 Sunburst',
+        key: 'p_or::openai/gpt-image-2.6-sunburst-20261201',
+      },
+    ]
+
+    const selected = [{ providerId: 'p_or', model: 'openai/gpt-image-2.6-sunburst' }]
+    const groups = groupModelChoicesByName(choices, selected, {}, 'p_or::openai/gpt-image-2.6-sunburst')
+
+    // 跨渠道同名 GPT Image 2.6 Sunburst 合并成 1 个胶囊（含 openrouter + CORS 两个渠道），位置锚定在首位
+    expect(groups).toHaveLength(3)
+    expect(groups[0].displayName).toBe('GPT Image 2.6 Sunburst')
+    expect(groups[0].choices.map((c) => c.providerName)).toEqual(['openrouter', 'CORS'])
+    expect(groups[0].activeChoice.key).toBe('p_or::openai/gpt-image-2.6-sunburst')
+    // 同渠道内另一模型 ID 保持独立不被隐藏
+    expect(groups[2].choices).toHaveLength(1)
+    expect(groups[2].activeChoice.key).toBe('p_or::openai/gpt-image-2.6-sunburst-20261201')
+
+    // 1) 抽屉顶部通道筛选切到 CORS 时，智能切到 CORS 下的同名模型（不再被误判反弹回全部通道）
+    const corsInspect = pickTargetForChannelFilter({
+      filterProviderId: 'p_cors',
+      allChoices: choices,
+      groupedItems: groups,
+      selectedTargets: selected,
+      currentEditingKey: 'p_or::openai/gpt-image-2.6-sunburst',
+    })
+    expect(corsInspect).toBe('p_cors::gpt-image-2.6-sunburst')
+
+    // 切回全部通道时，重新对齐到聚合组当前激活渠道
+    const backAllInspect = pickTargetForChannelFilter({
+      filterProviderId: '__all__',
+      allChoices: choices,
+      groupedItems: groups,
+      selectedTargets: selected,
+      currentEditingKey: 'p_cors::gpt-image-2.6-sunburst',
+    })
+    expect(backAllInspect).toBe('p_or::openai/gpt-image-2.6-sunburst')
+
+    // 2) 点击渠道名向上浮层从 openrouter 切到 CORS：自动替换已勾选目标、前置顺位零跳动
+    const switched = computeChannelSwitch({
+      group: groups[0],
+      nextChoice: choices[2],
+      selectedTargets: selected,
+      allOrderedKeys: choices.map((c) => c.key),
+    })
+    expect(switched.selectionChanged).toBe(true)
+    expect(switched.nextSelectedTargets).toEqual([
+      { providerId: 'p_cors', model: 'gpt-image-2.6-sunburst' },
+    ])
+    expect(switched.orderChanged).toBe(true)
+    expect(switched.nextModelOrder[0]).toBe('p_cors::gpt-image-2.6-sunburst')
+    expect(switched.nextModelOrder[1]).toBe('p_or::openai/gpt-image-2.6-sunburst')
+
+    // 首选渠道持久化往返正常
+    savePreferredModelChannels({ [groups[0].groupKey]: switched.preferredKey })
+    expect(loadPreferredModelChannels()).toEqual({
+      [groups[0].groupKey]: 'p_cors::gpt-image-2.6-sunburst',
+    })
+
+    // 3) 若两渠道同时勾选，取消勾选其中一个后，聚合胶囊自动切换展示剩余已勾选渠道（绝不隐藏已选状态）
+    const dualSelected = [
+      { providerId: 'p_or', model: 'openai/gpt-image-2.6-sunburst' },
+      { providerId: 'p_cors', model: 'gpt-image-2.6-sunburst' },
+    ]
+    const dualGroups = groupModelChoicesByName(
+      choices,
+      dualSelected,
+      { [groups[0].groupKey]: 'p_cors::gpt-image-2.6-sunburst' },
+      null,
+    )
+    expect(dualGroups[0].activeChoice.key).toBe('p_cors::gpt-image-2.6-sunburst')
+    expect(dualGroups[0].checkedChoices).toHaveLength(2)
+
+    // 取消勾选 CORS 后，即便偏好仍记着 CORS，也自动切回展示仍被勾选的 openrouter
+    const afterUncheckCors = groupModelChoicesByName(
+      choices,
+      [{ providerId: 'p_or', model: 'openai/gpt-image-2.6-sunburst' }],
+      { [groups[0].groupKey]: 'p_cors::gpt-image-2.6-sunburst' },
+      null,
+    )
+    expect(afterUncheckCors[0].activeChoice.key).toBe('p_or::openai/gpt-image-2.6-sunburst')
+
+    // 4) 拖拽聚合胶囊重排时，整组多渠道 key 作为整体块移动
+    const reordered = moveKeyBlockInOrder(
+      switched.nextModelOrder,
+      groups[0].choices.map((c) => c.key),
+      ['p_or::google/gemini-nano-banana-3'],
+      true,
+    )
+    expect(reordered.slice(0, 3)).toEqual([
+      'p_or::google/gemini-nano-banana-3',
+      'p_cors::gpt-image-2.6-sunburst',
+      'p_or::openai/gpt-image-2.6-sunburst',
+    ])
   })
 })
