@@ -102,7 +102,7 @@ export function SlidingPills<T extends string = string>({
         w,
         h,
         visible: true,
-        animate: canAnimate,
+        animate: canAnimate && prev.visible,
       }
     })
   }, [])

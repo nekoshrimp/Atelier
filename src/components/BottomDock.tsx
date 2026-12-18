@@ -1409,38 +1409,51 @@ export function BottomDock({
                   </button>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {ctrl.presets!.map((preset) => {
-                  const isActive = normalizedVal === preset.value.toLowerCase()
-                  const [primaryText, subText] = preset.label.split(' · ')
-                  return (
-                    <button
-                      key={preset.value}
-                      type="button"
-                      title={
-                        isActive
-                          ? t('点击取消该尺寸，恢复按上方比例×档位', 'Click to clear and revert to ratio × tier')
-                          : t(`一键填入 ${preset.value}`, `Apply ${preset.value}`)
-                      }
-                      onClick={() =>
-                        applyInspectedPatch({
-                          [ctrl.key]: isActive ? '' : preset.value,
-                        } as Partial<GenerationParams>)
-                      }
-                      className={`inline-flex items-baseline gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium tabular-nums transition cursor-pointer ${
-                        isActive
-                          ? 'bg-[var(--primary)] text-[var(--primary-fg)] shadow-2xs'
-                          : 'bg-[var(--surface-card)] text-[var(--fg-muted)] ring-1 ring-[var(--border)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]'
-                      }`}
-                    >
-                      <span>{primaryText}</span>
-                      {subText && (
-                        <span className="text-[10px] font-normal opacity-65">{subText}</span>
-                      )}
-                    </button>
-                  )
-                })}
-              </div>
+              <SlidingPills
+                animateChanges={allowInnerPillSlide}
+                tabularNums
+                className="gap-1.5"
+                value={
+                  !normalizedVal
+                    ? ''
+                    : ctrl.presets!.find((p) => p.value.toLowerCase() === normalizedVal)?.value ??
+                      '__custom_typed__'
+                }
+                onChange={(nextVal) =>
+                  applyInspectedPatch({
+                    [ctrl.key]:
+                      nextVal && nextVal.toLowerCase() === normalizedVal ? '' : nextVal,
+                  } as Partial<GenerationParams>)
+                }
+                options={[
+                  {
+                    value: '',
+                    label: t('按比例', 'By Ratio'),
+                    title: t('不覆盖像素尺寸，按上方比例×档位', 'Use aspect ratio × tier above'),
+                  },
+                  ...ctrl.presets!.map((preset) => {
+                    const isActive = normalizedVal === preset.value.toLowerCase()
+                    const [primaryText, subText] = preset.label.split(' · ')
+                    return {
+                      value: preset.value,
+                      title: isActive
+                        ? t(
+                            '再次点击取消该尺寸，恢复按上方比例×档位',
+                            'Click again to clear and revert to ratio × tier',
+                          )
+                        : t(`一键填入 ${preset.value}`, `Apply ${preset.value}`),
+                      label: (
+                        <>
+                          <span>{primaryText}</span>
+                          {subText && (
+                            <span className="text-[10px] font-normal opacity-65">{subText}</span>
+                          )}
+                        </>
+                      ),
+                    }
+                  }),
+                ]}
+              />
             </div>
           ) : (
             <input
