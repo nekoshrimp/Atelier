@@ -929,4 +929,114 @@ describe('clean atelier-studio v1 storage, layer model, and backup engine', () =
     expect(useStudioStore.getState().getEffectiveModelParams(orSunburst).ratio).toBe('auto')
     expect(useStudioStore.getState().getEffectiveModelParams(corsSunburst).ratio).toBe('auto')
   })
+
+  it('点击某楼某模型参数摘要一键采用到底栏、支持撤销还原，且在下一次手动改动后自动清除提示条', async () => {
+    const pOr = upsertProvider({
+      name: 'openrouter',
+      protocol: 'openrouter',
+      baseURL: 'https://openrouter.ai/api/v1',
+      models: ['openai/gpt-image-2.6-sunburst'],
+    }).find((p) => p.name === 'openrouter')!
+
+    const pKouri = upsertProvider({
+      name: 'kouri ai',
+      protocol: 'openai-images',
+      baseURL: 'https://kouri.example.com/v1',
+      models: ['gpt-image-2.6-sunburst'],
+    }).find((p) => p.name === 'kouri ai')!
+
+    const orTarget = { providerId: pOr.id, model: 'openai/gpt-image-2.6-sunburst' }
+    const kouriTarget = { providerId: pKouri.id, model: 'gpt-image-2.6-sunburst' }
+
+    await useStudioStore.getState().init()
+    useStudioStore.getState().setSelectedTargets([orTarget])
+    useStudioStore.getState().patchModelParams(orTarget, {
+      ratio: '16:9',
+      resolution: '2k',
+      quality: 'high',
+    })
+
+    const fakeRunFloor1: GenerationRecord = {
+      id: 'gen_floor_1',
+      sessionId: useStudioStore.getState().activeSessionId,
+      layerId: 'layer_1',
+      prompt: 'test',
+      refImageIds: [],
+      markupAssetId: null,
+      providerId: pKouri.id,
+      providerName: 'kouri ai',
+      model: 'gpt-image-2.6-sunburst',
+      params: {
+        ...useStudioStore.getState().getEffectiveModelParams(kouriTarget),
+        ratio: '3:4',
+        resolution: '1k',
+        quality: 'low',
+        n: 2,
+      },
+      status: 'success',
+      error: null,
+      outputImageIds: [],
+      createdAt: 1000,
+    }
+
+    const fakeRunFloor2: GenerationRecord = {
+      ...fakeRunFloor1,
+      id: 'gen_floor_2',
+      layerId: 'layer_2',
+      params: {
+        ...fakeRunFloor1.params,
+        ratio: '1:1',
+        resolution: '4k',
+        quality: 'medium',
+        n: 1,
+      },
+    }
+
+    // 1) 点击 #01 楼 kouri ai 的参数摘要：参数落到底栏、切换激活渠道、展示常驻「已应用 + 撤销」条
+    const res1 = useStudioStore.getState().applyRunParamsToModel(fakeRunFloor1, 1)
+    expect(res1.ok).toBe(true)
+    expect(useStudioStore.getState().appliedParamNotice?.runId).toBe('gen_floor_1')
+    expect(useStudioStore.getState().appliedParamNotice?.layerIndex).toBe(1)
+    expect(useStudioStore.getState().getEffectiveModelParams(kouriTarget).ratio).toBe('3:4')
+    expect(useStudioStore.getState().getEffectiveModelParams(kouriTarget).resolution).toBe('1k')
+    expect(useStudioStore.getState().getEffectiveModelParams(kouriTarget).n).toBe(2)
+
+    // 2) 未手动改参数前继续点 #02 楼试采：保留最初 16:9 / 2k 基线，点一次撤销即可彻底回到最原初配置
+    useStudioStore.getState().applyRunParamsToModel(fakeRunFloor2, 2)
+    expect(useStudioStore.getState().appliedParamNotice?.runId).toBe('gen_floor_2')
+    expect(useStudioStore.getState().getEffectiveModelParams(kouriTarget).ratio).toBe('1:1')
+    expect(useStudioStore.getState().getEffectiveModelParams(kouriTarget).resolution).toBe('4k')
+
+    useStudioStore.getState().undoAppliedRunParams()
+    expect(useStudioStore.getState().appliedParamNotice).toBeNull()
+    expect(useStudioStore.getState().getEffectiveModelParams(orTarget).ratio).toBe('16:9')
+    expect(useStudioStore.getState().getEffectiveModelParams(orTarget).resolution).toBe('2k')
+    expect(useStudioStore.getState().getEffectiveModelParams(orTarget).quality).toBe('high')
+    expect(useStudioStore.getState().selectedTargets).toEqual([orTarget])
+
+    // 3) 再次采用后，若用户下一次手动修改任意参数，提示条自动消失且保留新的手动改动
+    useStudioStore.getState().applyRunParamsToModel(fakeRunFloor1, 1)
+    expect(useStudioStore.getState().appliedParamNotice).not.toBeNull()
+    useStudioStore.getState().patchModelParams(kouriTarget, { ratio: '2:3', size: '' })
+    expect(useStudioStore.getState().appliedParamNotice).toBeNull()
+    expect(useStudioStore.getState().getEffectiveModelParams(kouriTarget).ratio).toBe('2:3')
+
+    // 4) 若历史出图的原渠道已删除，按模型命名自动兜底找到当前还在的同名渠道采用参数
+    const deletedProviderRun: GenerationRecord = {
+      ...fakeRunFloor1,
+      id: 'gen_deleted_provider',
+      providerId: 'p_deleted_old',
+      providerName: 'old-relay',
+      model: 'gpt-image-2.6-sunburst',
+      params: {
+        ...fakeRunFloor1.params,
+        ratio: '4:3',
+        resolution: '2k',
+      },
+    }
+    const fallbackRes = useStudioStore.getState().applyRunParamsToModel(deletedProviderRun, 3)
+    expect(fallbackRes.ok).toBe(true)
+    expect(useStudioStore.getState().appliedParamNotice?.runId).toBe('gen_deleted_provider')
+    expect(useStudioStore.getState().getEffectiveModelParams(orTarget).ratio).toBe('4:3')
+  })
 })

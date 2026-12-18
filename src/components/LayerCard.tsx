@@ -92,6 +92,8 @@ export function LayerCard({
   const getEffectiveModelParams = useStudioStore((s) => s.getEffectiveModelParams)
   const activeTasks = useStudioStore((s) => s.activeTasks)
   const assets = useStudioStore((s) => s.assets)
+  const appliedParamNotice = useStudioStore((s) => s.appliedParamNotice)
+  const applyRunParamsToModel = useStudioStore((s) => s.applyRunParamsToModel)
   const generateInLayer = useStudioStore((s) => s.generateInLayer)
   const branchLayerToDraft = useStudioStore((s) => s.branchLayerToDraft)
   const cancelRun = useStudioStore((s) => s.cancelRun)
@@ -423,9 +425,22 @@ export function LayerCard({
       run.params?.raw ? 'Raw' : null,
       run.params?.style && run.params.style !== 'AUTO' ? run.params.style : null,
       run.params?.outputFormat ? String(run.params.outputFormat).toUpperCase() : null,
+      run.params?.n && run.params.n > 1 ? `×${run.params.n}` : null,
+      run.params?.extraOptions?.trim() ? '+JSON' : null,
     ]
       .filter(Boolean)
       .join(' · ')
+    const isAppliedRun = appliedParamNotice?.runId === run.id
+    const specLabel = specSummary || t('默认参数', 'Defaults')
+    const specTooltip = isAppliedRun
+      ? t(
+          `当前底栏已采用本次参数（${specLabel}）· 可在底部点「撤销」还原，或手动改参数后自动解除`,
+          `Currently applied to bottom bar (${specLabel}) · Click Undo at bottom to revert, or edit any param manually`,
+        )
+      : t(
+          `参数：${specLabel} · 点击将本次参数采用到底栏（支持随时撤销）`,
+          `Params: ${specLabel} · Click to apply these parameters to the bottom bar (undoable)`,
+        )
 
     return (
       <div
@@ -452,11 +467,21 @@ export function LayerCard({
             >
               {displayModelName}
             </span>
-            {specSummary && (
-              <span className="shrink-0 text-[10px] text-[var(--fg-subtle)] tabular-nums">
-                {specSummary}
-              </span>
-            )}
+            <button
+              type="button"
+              title={specTooltip}
+              onClick={(e) => {
+                e.stopPropagation()
+                applyRunParamsToModel(run, layer.index)
+              }}
+              className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] tabular-nums transition cursor-pointer ${
+                isAppliedRun
+                  ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
+                  : 'text-[var(--fg-subtle)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]'
+              }`}
+            >
+              {specLabel}
+            </button>
             {run.revisedPrompt && run.revisedPrompt.trim() !== run.prompt.trim() && (
               <button
                 type="button"

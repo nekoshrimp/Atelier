@@ -46,6 +46,7 @@ import {
   loadModelAliases,
   loadModelOrder,
   loadModelParamsMap,
+  loadPreferredModelChannels,
   loadProviders,
   loadSelectedTargets,
   removeProvider,
@@ -53,6 +54,7 @@ import {
   saveModelAliases,
   saveModelOrder,
   saveModelParamsMap,
+  savePreferredModelChannels,
   saveSelectedTargets,
   sortTargetsByModelOrder,
   upsertProvider,
@@ -62,15 +64,21 @@ import {
   generateImages,
   getModelParamSchema,
   resolveProtocol,
+  summarizeModelParams,
   supportsPromptlessTask,
   toBlob,
   type RefImageInput,
 } from '@/protocols'
 import {
+  computeChannelSwitch,
   findSameNameSiblingTargets,
+  groupModelChoicesByName,
   isSameModelByName,
+  normalizeModelGroupName,
   projectParamsToTargetSchema,
+  type ModelChoiceItem,
 } from '@/lib/modelGroups'
+import { formatAutoModelShortName, resolveModelDisplayName } from '@/lib/modelNames'
 import { computeBlobSha256, imageExtension, imageMimeType } from '@/storage/imageMeta'
 import {
   canDeleteSingleOutputAsset,
@@ -128,6 +136,20 @@ export interface JumpHighlight {
   generationId?: string
 }
 
+export interface AppliedRunParamsNotice {
+  id: string
+  runId: string
+  layerIndex: number
+  target: ModelTarget
+  providerName: string
+  displayName: string
+  summary: string
+  previousModelParamsByTarget: Record<string, Partial<GenerationParams>>
+  previousSelectedTargets: ModelTarget[]
+  previousPreferredModelChannels: Record<string, string>
+  appliedAt: number
+}
+
 export interface DraftLayerState {
   prompt: string
   refImageIds: string[]
@@ -163,8 +185,12 @@ interface StudioState {
   modelAliases: Record<string, string>
   /** 每个模型完全独立保存各自的参数（key = `${providerId}::${model}`） */
   modelParamsByTarget: Record<string, Partial<GenerationParams>>
+  /** 多渠道同名模型各自记住的当前激活渠道（key = groupKey） */
+  preferredModelChannels: Record<string, string>
   /** 是否开启「同名模型跨渠道设置沿用」（默认开启，按模型命名匹配，无视原始 ID 差异） */
   crossChannelParamSync: boolean
+  /** 从某楼某模型一键采用参数后的底部常驻提示与撤销快照（直到下次手动改参数或点撤销才消失） */
+  appliedParamNotice: AppliedRunParamsNotice | null
 
   draftsBySession: Record<string, DraftLayerState>
   focusedLayerId: string | null
@@ -205,11 +231,18 @@ interface StudioState {
   setSelectedTargets: (targets: ModelTarget[]) => void
   setModelOrder: (order: string[]) => void
   setModelAlias: (target: ModelTarget, alias: string) => void
+  setPreferredModelChannel: (groupKey: string, choiceKey: string) => void
   getEffectiveModelParams: (target: ModelTarget) => GenerationParams
   patchModelParams: (target: ModelTarget, patch: Partial<GenerationParams>) => void
   resetModelParams: (target: ModelTarget) => void
   setCrossChannelParamSync: (enabled: boolean, anchorTarget?: ModelTarget | null) => void
   carryOverModelParams: (fromTarget: ModelTarget, toTarget: ModelTarget) => void
+  applyRunParamsToModel: (
+    run: GenerationRecord,
+    layerIndex: number,
+  ) => { ok: boolean; target?: ModelTarget }
+  undoAppliedRunParams: () => void
+  dismissAppliedRunParams: () => void
 
   // Draft & Layer focus
   setFocusedLayer: (layerId: string | null) => void
@@ -505,7 +538,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   modelOrder: [],
   modelAliases: {},
   modelParamsByTarget: {},
+  preferredModelChannels: loadPreferredModelChannels(),
   crossChannelParamSync: loadCrossChannelParamSync(),
+  appliedParamNotice: null,
 
   draftsBySession: loadDraftsMap(),
   focusedLayerId: null,
@@ -563,6 +598,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         providers,
       )
       const modelParamsByTarget = loadModelParamsMap()
+      const preferredModelChannels = loadPreferredModelChannels()
       const crossChannelParamSync = loadCrossChannelParamSync()
       const loadedDrafts = loadDraftsMap()
       const [rawSessions, layers, generations, assets, usage] = await Promise.all([
@@ -675,6 +711,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         modelOrder,
         modelAliases,
         modelParamsByTarget,
+        preferredModelChannels,
         crossChannelParamSync,
         draftsBySession,
         sessions: cleanedSessions,
@@ -1165,6 +1202,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     })
   },
 
+  setPreferredModelChannel(groupKey, choiceKey) {
+    set((s) => {
+      if (s.preferredModelChannels[groupKey] === choiceKey) return s
+      const next = { ...s.preferredModelChannels, [groupKey]: choiceKey }
+      savePreferredModelChannels(next)
+      return { preferredModelChannels: next }
+    })
+  },
+
   getEffectiveModelParams(target) {
     const state = get()
     const provider = state.providers.find((p) => p.id === target.providerId) || null
@@ -1249,7 +1295,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       }
 
       saveModelParamsMap(next)
-      return { modelParamsByTarget: next }
+      return { modelParamsByTarget: next, appliedParamNotice: null }
     })
   },
 
@@ -1265,7 +1311,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         }
       }
       saveModelParamsMap(next)
-      return { modelParamsByTarget: next }
+      return { modelParamsByTarget: next, appliedParamNotice: null }
     })
   },
 
@@ -1316,6 +1362,221 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
     saveModelParamsMap(next)
     set({ modelParamsByTarget: next })
+  },
+
+  applyRunParamsToModel(run, layerIndex) {
+    const state = get()
+    const { providers, modelAliases, modelOrder, selectedTargets, preferredModelChannels } = state
+    const rankMap = buildModelRankMap(modelOrder, providers)
+
+    const allChoices: ModelChoiceItem[] = []
+    for (const p of providers) {
+      for (const m of p.models) {
+        allChoices.push({
+          providerId: p.id,
+          providerName: p.name,
+          model: m,
+          displayName: resolveModelDisplayName(modelAliases, m, p.id),
+          key: modelTargetKey({ providerId: p.id, model: m }),
+        })
+      }
+    }
+    allChoices.sort((a, b) => (rankMap.get(a.key) ?? 99999) - (rankMap.get(b.key) ?? 99999))
+
+    // 1) 优先匹配原渠道 + 原模型；若渠道/ID 已变更，按模型规范化命名兜底匹配同名模型
+    let matchedChoice =
+      allChoices.find((c) => c.providerId === run.providerId && c.model === run.model) || null
+
+    if (!matchedChoice) {
+      const runDisplay = resolveModelDisplayName(modelAliases, run.model, run.providerId)
+      const normTargets = new Set<string>(
+        [
+          normalizeModelGroupName(runDisplay),
+          normalizeModelGroupName(formatAutoModelShortName(run.model)),
+        ].filter(Boolean),
+      )
+      const nameCandidates = allChoices.filter((c) =>
+        normTargets.has(normalizeModelGroupName(c.displayName)),
+      )
+      if (nameCandidates.length > 0) {
+        const selectedSet = new Set(selectedTargets.map((t) => modelTargetKey(t)))
+        matchedChoice =
+          nameCandidates.find((c) => c.providerId === run.providerId) ||
+          nameCandidates.find((c) => run.providerName && c.providerName === run.providerName) ||
+          nameCandidates.find((c) => selectedSet.has(c.key)) ||
+          nameCandidates[0]
+      }
+    }
+
+    if (!matchedChoice) {
+      state.showToast(
+        tr(
+          '当前通道列表中已找不到该模型，请先在「管理通道」里添加',
+          'Model not found in current channels — add it under Channels first',
+        ),
+        'warn',
+      )
+      return { ok: false }
+    }
+
+    const target: ModelTarget = {
+      providerId: matchedChoice.providerId,
+      model: matchedChoice.model,
+    }
+    const targetKey = matchedChoice.key
+    const targetProvider = providers.find((p) => p.id === target.providerId) || null
+    const targetSchema = getModelParamSchema(targetProvider, target.model)
+    const runProvider = providers.find((p) => p.id === run.providerId) || null
+    const sameProtocol = Boolean(
+      targetProvider &&
+        (run.providerId === target.providerId ||
+          (runProvider && resolveProtocol(runProvider) === resolveProtocol(targetProvider))),
+    )
+
+    // 连续在同一个模型上试采不同楼层参数时，保留首次借用前的原始基线以便一键彻底撤销
+    const existingNotice = state.appliedParamNotice
+    const reuseBaseline =
+      existingNotice !== null && isSameModelByName(existingNotice.target, target, modelAliases)
+    const previousModelParamsByTarget: Record<string, Partial<GenerationParams>> = reuseBaseline
+      ? existingNotice.previousModelParamsByTarget
+      : Object.fromEntries(
+          Object.entries(state.modelParamsByTarget).map(([k, v]) => [k, { ...v }]),
+        )
+    const previousSelectedTargets: ModelTarget[] = reuseBaseline
+      ? existingNotice.previousSelectedTargets
+      : selectedTargets.map((t) => ({ ...t }))
+    const previousPreferredModelChannels: Record<string, string> = reuseBaseline
+      ? existingNotice.previousPreferredModelChannels
+      : { ...preferredModelChannels }
+
+    const projected = projectParamsToTargetSchema(
+      run.params || {},
+      targetSchema,
+      { ...targetSchema.defaults } as GenerationParams,
+      { sameProtocol },
+    )
+
+    const nextParamsMap: Record<string, Partial<GenerationParams>> = {
+      ...state.modelParamsByTarget,
+      [targetKey]: { ...projected },
+    }
+
+    if (state.crossChannelParamSync) {
+      const targetProtocol = targetProvider ? resolveProtocol(targetProvider) : null
+      const sourceEffective = { ...targetSchema.defaults, ...projected } as GenerationParams
+      const siblings = findSameNameSiblingTargets(target, providers, modelAliases)
+      for (const sib of siblings) {
+        const sibKey = modelTargetKey(sib)
+        const sibProvider = providers.find((p) => p.id === sib.providerId) || null
+        const sibProtocol = sibProvider ? resolveProtocol(sibProvider) : null
+        const sibSchema = getModelParamSchema(sibProvider, sib.model)
+        const sibPrev = nextParamsMap[sibKey] || {}
+        const sibCurrent = { ...sibSchema.defaults, ...sibPrev } as GenerationParams
+        const sibProjected = projectParamsToTargetSchema(sourceEffective, sibSchema, sibCurrent, {
+          sameProtocol: Boolean(targetProtocol && sibProtocol && targetProtocol === sibProtocol),
+        })
+        if (Object.keys(sibProjected).length > 0) {
+          nextParamsMap[sibKey] = { ...sibPrev, ...sibProjected }
+        }
+      }
+    }
+
+    // 同步多渠道胶囊的激活渠道，并确保目标模型处于勾选态（不清空其他已选模型）
+    let nextPreferred = preferredModelChannels
+    let nextSelected = selectedTargets
+    let nextOrder = modelOrder
+
+    const groups = groupModelChoicesByName(allChoices, selectedTargets, preferredModelChannels, null)
+    const matchedGroup = groups.find((g) => g.choices.some((c) => c.key === targetKey)) || null
+
+    if (matchedGroup && matchedGroup.choices.length > 1) {
+      if (preferredModelChannels[matchedGroup.groupKey] !== targetKey) {
+        nextPreferred = { ...preferredModelChannels, [matchedGroup.groupKey]: targetKey }
+      }
+      if (matchedGroup.activeChoice.key !== targetKey) {
+        const sw = computeChannelSwitch({
+          group: matchedGroup,
+          nextChoice: matchedChoice,
+          selectedTargets,
+          allOrderedKeys: allChoices.map((c) => c.key),
+        })
+        if (sw.selectionChanged) nextSelected = sw.nextSelectedTargets
+        if (sw.orderChanged) nextOrder = sw.nextModelOrder
+      }
+    }
+
+    if (!nextSelected.some((t) => t.providerId === target.providerId && t.model === target.model)) {
+      nextSelected = sortTargetsByModelOrder([...nextSelected, target], nextOrder, providers)
+    }
+
+    saveModelParamsMap(nextParamsMap)
+    if (nextPreferred !== preferredModelChannels) {
+      savePreferredModelChannels(nextPreferred)
+    }
+    if (nextOrder !== modelOrder) {
+      saveModelOrder(nextOrder)
+    }
+    if (nextSelected !== selectedTargets) {
+      saveSelectedTargets(nextSelected)
+    }
+
+    const effectiveApplied = { ...targetSchema.defaults, ...projected } as GenerationParams
+    const summary = summarizeModelParams(targetSchema, effectiveApplied)
+
+    const notice: AppliedRunParamsNotice = {
+      id: newId('apply'),
+      runId: run.id,
+      layerIndex,
+      target,
+      providerName: matchedChoice.providerName,
+      displayName: matchedChoice.displayName,
+      summary,
+      previousModelParamsByTarget,
+      previousSelectedTargets,
+      previousPreferredModelChannels,
+      appliedAt: Date.now(),
+    }
+
+    set({
+      modelParamsByTarget: nextParamsMap,
+      preferredModelChannels: nextPreferred,
+      modelOrder: nextOrder,
+      selectedTargets: nextSelected,
+      appliedParamNotice: notice,
+    })
+
+    return { ok: true, target }
+  },
+
+  undoAppliedRunParams() {
+    const state = get()
+    const notice = state.appliedParamNotice
+    if (!notice) return
+
+    // 过滤已被删除的通道，确保撤销后不会留下无效选中目标
+    const validSelected = notice.previousSelectedTargets.filter((t) =>
+      state.providers.some((p) => p.id === t.providerId && p.models.includes(t.model)),
+    )
+    const restoredSelected = sortTargetsByModelOrder(
+      validSelected,
+      state.modelOrder,
+      state.providers,
+    )
+
+    saveModelParamsMap(notice.previousModelParamsByTarget)
+    saveSelectedTargets(restoredSelected)
+    savePreferredModelChannels(notice.previousPreferredModelChannels)
+
+    set({
+      modelParamsByTarget: notice.previousModelParamsByTarget,
+      selectedTargets: restoredSelected,
+      preferredModelChannels: notice.previousPreferredModelChannels,
+      appliedParamNotice: null,
+    })
+  },
+
+  dismissAppliedRunParams() {
+    set({ appliedParamNotice: null })
   },
 
   setFocusedLayer(layerId) {
@@ -2504,6 +2765,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       activeTasks: {},
       draftsBySession: {},
       focusedLayerId: null,
+      appliedParamNotice: null,
       usage,
     })
     get().showToast(

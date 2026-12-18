@@ -45,11 +45,7 @@ import {
   type ModelChoiceItem,
   type ModelGroupItem,
 } from '@/lib/modelGroups'
-import {
-  buildModelRankMap,
-  loadPreferredModelChannels,
-  savePreferredModelChannels,
-} from '@/storage/providers'
+import { buildModelRankMap } from '@/storage/providers'
 import {
   getModelParamSchema,
   sanitizeModelParamsPatch,
@@ -99,18 +95,22 @@ export function BottomDock({
   const modelOrder = useStudioStore((s) => s.modelOrder)
   const modelAliases = useStudioStore((s) => s.modelAliases)
   const modelParamsByTarget = useStudioStore((s) => s.modelParamsByTarget)
+  const preferredChannelByGroup = useStudioStore((s) => s.preferredModelChannels)
   const crossChannelParamSync = useStudioStore((s) => s.crossChannelParamSync)
+  const appliedParamNotice = useStudioStore((s) => s.appliedParamNotice)
   const jumpSignal = useStudioStore((s) => s.jumpSignal)
 
   const toggleModelTarget = useStudioStore((s) => s.toggleModelTarget)
   const setSelectedTargets = useStudioStore((s) => s.setSelectedTargets)
   const clearSelectedTargets = useStudioStore((s) => s.clearSelectedTargets)
   const setModelOrder = useStudioStore((s) => s.setModelOrder)
+  const setPreferredModelChannel = useStudioStore((s) => s.setPreferredModelChannel)
   const getEffectiveModelParams = useStudioStore((s) => s.getEffectiveModelParams)
   const patchModelParams = useStudioStore((s) => s.patchModelParams)
   const resetModelParams = useStudioStore((s) => s.resetModelParams)
   const setCrossChannelParamSync = useStudioStore((s) => s.setCrossChannelParamSync)
   const carryOverModelParams = useStudioStore((s) => s.carryOverModelParams)
+  const undoAppliedRunParams = useStudioStore((s) => s.undoAppliedRunParams)
   const uploadMaterialFiles = useStudioStore((s) => s.uploadMaterialFiles)
   const resolveAssetForSession = useStudioStore((s) => s.resolveAssetForSession)
   const showToast = useStudioStore((s) => s.showToast)
@@ -128,10 +128,6 @@ export function BottomDock({
   const [retainedTargetKey, setRetainedTargetKey] = useState<string | null>(null)
   // 多渠道时抽屉顶部的通道筛选（默认 '__all__' 混排去重全部模型，支持跨通道自由拖拽排序）
   const [drawerChannelFilter, setDrawerChannelFilter] = useState<string>('__all__')
-  // 多渠道同名模型各自记住的当前激活渠道（本地持久化）
-  const [preferredChannelByGroup, setPreferredChannelByGroup] = useState<Record<string, string>>(
-    () => loadPreferredModelChannels(),
-  )
   // 同名多渠道胶囊点击渠道名时向上丝滑飞出的渠道切换浮层
   const [channelPicker, setChannelPicker] = useState<ChannelPickerPopoverState | null>(null)
   const [channelPopoverLayout, setChannelPopoverLayout] = useState<{
@@ -140,6 +136,7 @@ export function BottomDock({
   } | null>(null)
   const [materialDragOver, setMaterialDragOver] = useState(false)
   const [flashedAssetId, setFlashedAssetId] = useState<string | null>(null)
+  const [flashedModelKey, setFlashedModelKey] = useState<string | null>(null)
 
   // 收起底栏与展开抽屉共享的按住拖拽实时自动排序状态
   const [liveOrder, setLiveOrder] = useState<string[] | null>(null)
@@ -239,14 +236,29 @@ export function BottomDock({
 
   const hasMultiProviders = providers.length > 1
 
-  const updatePreferredChannel = useCallback((groupKey: string, choiceKey: string) => {
-    setPreferredChannelByGroup((prev) => {
-      if (prev[groupKey] === choiceKey) return prev
-      const next = { ...prev, [groupKey]: choiceKey }
-      savePreferredModelChannels(next)
-      return next
-    })
-  }, [])
+  const updatePreferredChannel = useCallback(
+    (groupKey: string, choiceKey: string) => {
+      setPreferredModelChannel(groupKey, choiceKey)
+    },
+    [setPreferredModelChannel],
+  )
+
+  useEffect(() => {
+    if (!appliedParamNotice) {
+      setFlashedModelKey(null)
+      return
+    }
+    const targetKey = modelTargetKey(appliedParamNotice.target)
+    setFlashedModelKey(targetKey)
+    const matchedGroup = groupedModelItems.find((g) => g.choices.some((c) => c.key === targetKey))
+    if (matchedGroup) {
+      capsuleRefs.current
+        .get(matchedGroup.groupKey)
+        ?.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' })
+    }
+    const timer = window.setTimeout(() => setFlashedModelKey(null), 1300)
+    return () => window.clearTimeout(timer)
+  }, [appliedParamNotice?.id])
 
   const closeChannelPicker = useCallback((immediate = false) => {
     if (channelPickerCloseTimerRef.current !== null) {
@@ -2679,6 +2691,55 @@ export function BottomDock({
           </div>
         )}
 
+        {/* 从某楼点击参数摘要后常驻的「已应用 + 撤销」提示条（直到点撤销或下次手动改参数才消失） */}
+        {appliedParamNotice && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-note)] px-3 py-1.5 text-[11px] text-[var(--fg)]">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <SlidersHorizontal className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+              <span className="truncate font-medium">
+                {t(
+                  `已应用 #${String(appliedParamNotice.layerIndex).padStart(2, '0')} · ${hasMultiProviders && appliedParamNotice.providerName ? `${appliedParamNotice.providerName} · ` : ''}${appliedParamNotice.displayName} 参数`,
+                  `Applied #${String(appliedParamNotice.layerIndex).padStart(2, '0')} · ${hasMultiProviders && appliedParamNotice.providerName ? `${appliedParamNotice.providerName} · ` : ''}${appliedParamNotice.displayName} params`,
+                )}
+              </span>
+              {appliedParamNotice.summary && (
+                <span className="shrink-0 rounded bg-[var(--surface-card)] px-1.5 py-0.2 text-[10px] text-[var(--fg-muted)] tabular-nums">
+                  {appliedParamNotice.summary}
+                </span>
+              )}
+              <span className="hidden md:inline text-[10px] text-[var(--fg-subtle)]">
+                · {t('下次手动改动后自动消失', 'Clears on next manual edit')}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const key = modelTargetKey(appliedParamNotice.target)
+                  if (
+                    drawerChannelFilter !== '__all__' &&
+                    !key.startsWith(`${drawerChannelFilter}::`)
+                  ) {
+                    setDrawerChannelFilter('__all__')
+                  }
+                  setEditingTargetKey(key)
+                }}
+                className="rounded-lg bg-[var(--surface-card)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg-muted)] transition hover:bg-[var(--surface-2)] hover:text-[var(--fg)] cursor-pointer"
+              >
+                {t('查看参数', 'Inspect')}
+              </button>
+              <button
+                type="button"
+                onClick={undoAppliedRunParams}
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--primary-fg)] transition hover:opacity-90 cursor-pointer"
+              >
+                <RotateCcw className="h-3 w-3" />
+                {t('撤销', 'Undo')}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 收起态底栏：每个模型自带独立规格摘要胶囊，支持按住左右拖动实时自动排序 */}
         <div className="flex items-center justify-between gap-3">
           <div
@@ -2730,6 +2791,8 @@ export function BottomDock({
                   !channelPicker.closing &&
                   channelPicker.source === 'bar' &&
                   channelPicker.groupKey === item.groupKey
+                const isFlashedCapsule =
+                  flashedModelKey !== null && item.choices.some((c) => c.key === flashedModelKey)
                 const toggleTitle =
                   groupedModelItems.length > 1
                     ? t(
@@ -2757,9 +2820,11 @@ export function BottomDock({
                     } ${
                       isDraggingThis
                         ? 'relative z-30 shadow-[var(--shadow-pop)] ring-1 ring-[var(--border-strong)] cursor-grabbing'
-                        : groupedModelItems.length > 1
-                          ? 'cursor-grab'
-                          : ''
+                        : isFlashedCapsule
+                          ? 'jump-flash ring-2 ring-[var(--accent)]'
+                          : groupedModelItems.length > 1
+                            ? 'cursor-grab'
+                            : ''
                     }`}
                   >
                     {hasMultiProviders && isMultiChannel ? (
