@@ -17,6 +17,7 @@ import {
   Star,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react'
 import { useStudioStore } from '@/store/useStudioStore'
 import { useI18n } from '@/lib/useI18n'
@@ -1373,18 +1374,85 @@ export function BottomDock({
 
     if (ctrl.kind === 'text') {
       const strVal = String(inspectedParams[ctrl.key] ?? '')
+      const normalizedVal = strVal.trim().toLowerCase()
+      const hasPresets = Boolean(ctrl.presets && ctrl.presets.length > 0)
       return (
-        <div key={ctrl.key} className={ctrl.fullWidth ? 'md:col-span-2 lg:col-span-3' : ''}>
+        <div
+          key={ctrl.key}
+          className={ctrl.fullWidth || hasPresets ? 'md:col-span-2 lg:col-span-3' : ''}
+        >
           <div className="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">{ctrl.label}</div>
-          <input
-            type="text"
-            value={strVal}
-            placeholder={ctrl.placeholder || ''}
-            onChange={(e) =>
-              applyInspectedPatch({ [ctrl.key]: e.target.value } as Partial<GenerationParams>)
-            }
-            className="w-full rounded-lg bg-[var(--surface-card)] px-3 py-1.5 text-xs text-[var(--fg)] placeholder:text-[var(--fg-subtle)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--border-strong)]"
-          />
+          {hasPresets ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-full sm:w-52 shrink-0">
+                <input
+                  type="text"
+                  value={strVal}
+                  placeholder={ctrl.placeholder || ''}
+                  onChange={(e) =>
+                    applyInspectedPatch({ [ctrl.key]: e.target.value } as Partial<GenerationParams>)
+                  }
+                  className={`w-full rounded-lg bg-[var(--surface-card)] py-1.5 pl-3 text-xs text-[var(--fg)] placeholder:text-[var(--fg-subtle)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--border-strong)] tabular-nums ${
+                    strVal ? 'pr-7' : 'pr-3'
+                  }`}
+                />
+                {strVal && (
+                  <button
+                    type="button"
+                    title={t('清空自定义尺寸，恢复按上方比例×档位', 'Clear custom size and revert to ratio × tier')}
+                    onClick={() =>
+                      applyInspectedPatch({ [ctrl.key]: '' } as Partial<GenerationParams>)
+                    }
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-0.5 text-[var(--fg-subtle)] transition hover:bg-[var(--surface-2)] hover:text-[var(--fg)] cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {ctrl.presets!.map((preset) => {
+                  const isActive = normalizedVal === preset.value.toLowerCase()
+                  const [primaryText, subText] = preset.label.split(' · ')
+                  return (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      title={
+                        isActive
+                          ? t('点击取消该尺寸，恢复按上方比例×档位', 'Click to clear and revert to ratio × tier')
+                          : t(`一键填入 ${preset.value}`, `Apply ${preset.value}`)
+                      }
+                      onClick={() =>
+                        applyInspectedPatch({
+                          [ctrl.key]: isActive ? '' : preset.value,
+                        } as Partial<GenerationParams>)
+                      }
+                      className={`inline-flex items-baseline gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium tabular-nums transition cursor-pointer ${
+                        isActive
+                          ? 'bg-[var(--primary)] text-[var(--primary-fg)] shadow-2xs'
+                          : 'bg-[var(--surface-card)] text-[var(--fg-muted)] ring-1 ring-[var(--border)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)]'
+                      }`}
+                    >
+                      <span>{primaryText}</span>
+                      {subText && (
+                        <span className="text-[10px] font-normal opacity-65">{subText}</span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          ) : (
+            <input
+              type="text"
+              value={strVal}
+              placeholder={ctrl.placeholder || ''}
+              onChange={(e) =>
+                applyInspectedPatch({ [ctrl.key]: e.target.value } as Partial<GenerationParams>)
+              }
+              className="w-full rounded-lg bg-[var(--surface-card)] px-3 py-1.5 text-xs text-[var(--fg)] placeholder:text-[var(--fg-subtle)] outline-none ring-1 ring-[var(--border)] focus:ring-[var(--border-strong)]"
+            />
+          )}
         </div>
       )
     }

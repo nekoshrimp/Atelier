@@ -12,6 +12,7 @@ import {
 } from '../../gptImage'
 import {
   applyTransparentFormatMutex,
+  COMMON_CUSTOM_SIZE_PRESETS_4K,
   getStandardFormats,
   makeCompressionControl,
   makeCustomPixelSizeControl,
@@ -283,7 +284,7 @@ const gptImage26Spec: IsolatedModelSpec<OpenAiParams> = {
         makeCompressionControl(),
         ...(!isResponses && !isOpenRouter && !isReplicate ? [makeMarkupModeControl()] : []),
         ...(isOpenRouter ? [makeOpenRouterStreamControl(true)] : []),
-        makeCustomPixelSizeControl('1536x1024'),
+        makeCustomPixelSizeControl('1536x1024', undefined, COMMON_CUSTOM_SIZE_PRESETS_4K),
         ...makeGifControls(),
         ...(isOpenAiImages || isResponses ? makeSvgControls(isResponses) : []),
         ...((isFal && !isFalEdit) || isReplicate
@@ -389,7 +390,7 @@ const gptImage25Spec: IsolatedModelSpec<OpenAiParams> = {
         ...(isFal ? [makeDisableSafetyCheckerControl(), makeSafetyIdentifierControl(true)] : []),
         ...(isOpenAiImages ? [makeMarkupModeControl(), makePartialImagesControl()] : []),
         ...(isOpenRouter ? [makeOpenRouterStreamControl(false)] : []),
-        makeCustomPixelSizeControl('1536x1024'),
+        makeCustomPixelSizeControl('1536x1024', undefined, COMMON_CUSTOM_SIZE_PRESETS_4K),
         ...(isResponses ? makeResponsesControls() : []),
         ...(isOpenAiImages || isResponses ? [makeSafetyIdentifierControl()] : []),
         ...(isOpenAiRelayCtx(ctx) ? [makeResponseFormatControl()] : []),
@@ -464,7 +465,11 @@ const gptImage20Spec: IsolatedModelSpec<OpenAiParams> = {
           : []),
         ...(ctx.protocol === 'openai-images' ? [makePartialImagesControl()] : []),
         ...(isOpenRouter || isChatImage ? [makeOpenRouterStreamControl(false)] : []),
-        makeCustomPixelSizeControl(isGpt54 && isChatImage ? '2048x1152' : '1536x1024'),
+        makeCustomPixelSizeControl(
+          isGpt54 && isChatImage ? '2048x1152' : '1536x1024',
+          undefined,
+          COMMON_CUSTOM_SIZE_PRESETS_4K,
+        ),
         ...(isResponses ? makeResponsesControls() : []),
         ...(ctx.protocol === 'openai-images' || isResponses
           ? [makeSafetyIdentifierControl()]

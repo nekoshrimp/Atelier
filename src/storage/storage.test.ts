@@ -51,6 +51,7 @@ import {
   type ModelChoiceItem,
 } from '@/lib/modelGroups'
 import { getModelParamSchema } from '@/protocols'
+import { validCustomGptImageSize } from '@/protocols/gptImage'
 import { useStudioStore } from '@/store/useStudioStore'
 import type { AssetMeta, GenerationRecord, LayerRecord } from '@/types/studio'
 
@@ -1150,5 +1151,72 @@ describe('clean atelier-studio v1 storage, layer model, and backup engine', () =
       ['ref_1', 'ref_2'],
       ['ref_1', 'ref_2'],
     ])
+  })
+
+  it('exposes protocol-safe common custom pixel size presets including 1536x1024 and 2560x1440', () => {
+    const parsePx = (s: string) => {
+      const [w, h] = s.split('x').map(Number)
+      return { w, h, area: w * h }
+    }
+
+    // 1) GPT Image 2.6（OpenRouter）：包含 1536x1024 与 2560x1440 及 4K 档，且全部通过官方 16px / 8.29MP 校验
+    const gptSchema = getModelParamSchema(
+      { protocol: 'openrouter', baseURL: 'https://openrouter.ai/api/v1' },
+      'openai/gpt-image-2.6-sunburst',
+    )
+    const gptSizeCtrl = gptSchema.controls.find((c) => c.key === 'size')
+    expect(gptSizeCtrl?.kind).toBe('text')
+    const gptPresets = gptSizeCtrl?.kind === 'text' ? gptSizeCtrl.presets || [] : []
+    const gptValues = gptPresets.map((p) => p.value)
+    expect(gptValues).toContain('1536x1024')
+    expect(gptValues).toContain('2560x1440')
+    expect(gptValues).toContain('3840x2160')
+    for (const v of gptValues) {
+      expect(validCustomGptImageSize(v)).toBe(true)
+    }
+
+    // 2) Seedream 5.0 Pro（单图上限 4.62MP）：包含 1536x1024 与 2560x1440，且不含超限 3840x2160
+    const sdProSchema = getModelParamSchema(
+      { protocol: 'openrouter', baseURL: 'https://openrouter.ai/api/v1' },
+      'bytedance-seed/seedream-5.0-pro',
+    )
+    const sdProCtrl = sdProSchema.controls.find((c) => c.key === 'size')
+    const sdProValues = sdProCtrl?.kind === 'text' ? (sdProCtrl.presets || []).map((p) => p.value) : []
+    expect(sdProValues).toContain('1536x1024')
+    expect(sdProValues).toContain('2560x1440')
+    expect(sdProValues).not.toContain('3840x2160')
+    for (const v of sdProValues) {
+      const { area } = parsePx(v)
+      expect(area).toBeGreaterThanOrEqual(921_600)
+      expect(area).toBeLessThanOrEqual(4_624_220)
+    }
+
+    // 3) Seedream 5.0 Lite（单图下限 3.68MP）：包含 2560x1440，自动排除低于下限的 1536x1024
+    const sdLiteSchema = getModelParamSchema(
+      { protocol: 'openrouter', baseURL: 'https://openrouter.ai/api/v1' },
+      'bytedance-seed/seedream-5.0-lite',
+    )
+    const sdLiteCtrl = sdLiteSchema.controls.find((c) => c.key === 'size')
+    const sdLiteValues = sdLiteCtrl?.kind === 'text' ? (sdLiteCtrl.presets || []).map((p) => p.value) : []
+    expect(sdLiteValues).toContain('2560x1440')
+    expect(sdLiteValues).not.toContain('1536x1024')
+    for (const v of sdLiteValues) {
+      expect(parsePx(v).area).toBeGreaterThanOrEqual(3_686_400)
+    }
+
+    // 4) FLUX 1.1 Pro（最大边 1440）：自动限制在 1440 以内且 32px 对齐
+    const flux11Schema = getModelParamSchema(
+      { protocol: 'bfl', baseURL: 'https://api.bfl.ai' },
+      'flux-pro-1.1',
+    )
+    const flux11Ctrl = flux11Schema.controls.find((c) => c.key === 'size')
+    const flux11Values = flux11Ctrl?.kind === 'text' ? (flux11Ctrl.presets || []).map((p) => p.value) : []
+    expect(flux11Values.length).toBeGreaterThan(0)
+    for (const v of flux11Values) {
+      const { w, h } = parsePx(v)
+      expect(Math.max(w, h)).toBeLessThanOrEqual(1440)
+      expect(w % 32).toBe(0)
+      expect(h % 32).toBe(0)
+    }
   })
 })

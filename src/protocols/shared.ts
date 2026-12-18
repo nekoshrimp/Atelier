@@ -148,6 +148,8 @@ export interface TextControlSpec {
   label: string
   placeholder?: string
   fullWidth?: boolean
+  /** 渲染在输入框旁的常用快捷预设（点击填入，再次点击清空回退默认） */
+  presets?: OptionItem[]
   visibleWhen?: (params: GenerationParams) => boolean
 }
 
@@ -361,10 +363,63 @@ export function getPngJpegFormats(): OptionItem[] {
   ]
 }
 
+export const COMMON_CUSTOM_SIZE_PRESETS: OptionItem[] = [
+  { value: '1536x1024', label: '1536×1024 · 3:2' },
+  { value: '1024x1536', label: '1024×1536 · 2:3' },
+  { value: '1920x1088', label: '1920×1088 · 16:9' },
+  { value: '2048x2048', label: '2048×2048 · 1:1' },
+  { value: '2560x1440', label: '2560×1440 · 16:9' },
+  { value: '1440x2560', label: '1440×2560 · 9:16' },
+]
+
+export const COMMON_CUSTOM_SIZE_PRESETS_4K: OptionItem[] = [
+  ...COMMON_CUSTOM_SIZE_PRESETS,
+  { value: '3840x2160', label: '3840×2160 · 4K' },
+  { value: '2160x3840', label: '2160×3840 · 4K' },
+]
+
+export const COMMON_CUSTOM_SIZE_PRESETS_HIGH_MIN: OptionItem[] = [
+  { value: '2048x2048', label: '2048×2048 · 1:1' },
+  { value: '2560x1440', label: '2560×1440 · 16:9' },
+  { value: '1440x2560', label: '1440×2560 · 9:16' },
+  { value: '2848x1600', label: '2848×1600 · 16:9' },
+  { value: '3840x2160', label: '3840×2160 · 4K' },
+  { value: '2160x3840', label: '2160×3840 · 4K' },
+]
+
+const COMMON_CUSTOM_SIZE_PRESETS_MAX_2048: OptionItem[] = [
+  { value: '1024x1024', label: '1024×1024 · 1:1' },
+  { value: '1536x1024', label: '1536×1024 · 3:2' },
+  { value: '1024x1536', label: '1024×1536 · 2:3' },
+  { value: '1920x1088', label: '1920×1088 · 16:9' },
+  { value: '2048x2048', label: '2048×2048 · 1:1' },
+]
+
+const COMMON_CUSTOM_SIZE_PRESETS_MAX_1440: OptionItem[] = [
+  { value: '1024x1024', label: '1024×1024 · 1:1' },
+  { value: '1344x768', label: '1344×768 · 16:9' },
+  { value: '768x1344', label: '768×1344 · 9:16' },
+  { value: '1440x1024', label: '1440×1024 · 4:3' },
+  { value: '1024x1440', label: '1024×1440 · 3:4' },
+]
+
 export function makeCustomPixelSizeControl(
   hintPlaceholder = '1536x1024',
   customLabel?: string,
+  presets?: OptionItem[],
 ): TextControlSpec {
+  const isStarFormat =
+    hintPlaceholder.includes('*') || Boolean(customLabel && /\bW\*H\b/i.test(customLabel))
+  let resolvedPresets: OptionItem[] | undefined = presets
+  if (resolvedPresets === undefined && !isStarFormat) {
+    if (customLabel && /(?:–|-|~)\s*1440\b/.test(customLabel)) {
+      resolvedPresets = COMMON_CUSTOM_SIZE_PRESETS_MAX_1440
+    } else if (customLabel && /(?:–|-|~)\s*2048(?!²)\b/.test(customLabel)) {
+      resolvedPresets = COMMON_CUSTOM_SIZE_PRESETS_MAX_2048
+    } else {
+      resolvedPresets = COMMON_CUSTOM_SIZE_PRESETS
+    }
+  }
   return {
     kind: 'text',
     key: 'size',
@@ -375,6 +430,9 @@ export function makeCustomPixelSizeControl(
       `可选，如 ${hintPlaceholder}（留空按上方比例×档位）`,
       `Optional, e.g. ${hintPlaceholder} (empty uses ratio × tier)`,
     ),
+    ...(resolvedPresets && resolvedPresets.length > 0
+      ? { presets: resolvedPresets, fullWidth: true }
+      : {}),
   }
 }
 

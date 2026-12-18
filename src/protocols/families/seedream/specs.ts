@@ -3,6 +3,8 @@ import type { GenerationParams } from '@/types/studio'
 import type { SeedreamParams } from '../../params'
 import {
   applyTransparentFormatMutex,
+  COMMON_CUSTOM_SIZE_PRESETS_4K,
+  COMMON_CUSTOM_SIZE_PRESETS_HIGH_MIN,
   getPngJpegFormats,
   makeCustomPixelSizeControl,
   makeDisableSafetyCheckerControl,
@@ -151,7 +153,9 @@ const seedream55Spec: IsolatedModelSpec<SeedreamParams> = {
         ...(isFal
           ? [
               makeWatermarkControl(),
-              ...(!isFalLayerize ? [makeCustomPixelSizeControl('2048x2048')] : []),
+              ...(!isFalLayerize
+                ? [makeCustomPixelSizeControl('2048x2048', undefined, COMMON_CUSTOM_SIZE_PRESETS_4K)]
+                : []),
               makeDisableSafetyCheckerControl(),
             ]
           : []),
@@ -199,11 +203,13 @@ const seedream55Spec: IsolatedModelSpec<SeedreamParams> = {
             ]
           : []),
         ...(isNativeArk || protocol === 'deepinfra' ? [makeOptimizePromptControl(false)] : []),
-        ...(allowOrDecompose ? [makeCustomPixelSizeControl('2560x1440')] : []),
+        ...(allowOrDecompose
+          ? [makeCustomPixelSizeControl('2560x1440', undefined, COMMON_CUSTOM_SIZE_PRESETS_4K)]
+          : []),
         ...(isNativeArk
           ? [
               makeWatermarkControl(),
-              makeCustomPixelSizeControl('2816x1584'),
+              makeCustomPixelSizeControl('2816x1584', undefined, COMMON_CUSTOM_SIZE_PRESETS_4K),
               makeResponseFormatControl(),
               makeSeedreamSafetyIdentifierControl(),
             ]
@@ -478,7 +484,12 @@ const seedream50LiteSpec: IsolatedModelSpec<SeedreamParams> = {
       maxCount: isFal ? 6 : isOpenRouter || protocol === 'together' ? 4 : 1,
       supportsImage26Extras: false,
       controls: [
-        ...(isOpenRouter ? [makeCustomPixelSizeControl('2560x1440'), makeSeedControl()] : []),
+        ...(isOpenRouter
+          ? [
+              makeCustomPixelSizeControl('2560x1440', undefined, COMMON_CUSTOM_SIZE_PRESETS_HIGH_MIN),
+              makeSeedControl(),
+            ]
+          : []),
         ...(isReplicate
           ? [
               {
@@ -525,7 +536,7 @@ const seedream50LiteSpec: IsolatedModelSpec<SeedreamParams> = {
                 placeholder: '1',
               },
               makeWatermarkControl(),
-              makeCustomPixelSizeControl('2048x2048'),
+              makeCustomPixelSizeControl('2048x2048', undefined, COMMON_CUSTOM_SIZE_PRESETS_HIGH_MIN),
               makeDisableSafetyCheckerControl(),
             ]
           : []),
@@ -569,7 +580,7 @@ const seedream50LiteSpec: IsolatedModelSpec<SeedreamParams> = {
                 trueLabel: tr('开启 SSE 流式', 'Stream On'),
               },
               makeWatermarkControl(),
-              makeCustomPixelSizeControl('2848x1600'),
+              makeCustomPixelSizeControl('2848x1600', undefined, COMMON_CUSTOM_SIZE_PRESETS_HIGH_MIN),
               makeResponseFormatControl(),
             ]
           : []),
@@ -641,7 +652,16 @@ const seedream4xSpec: IsolatedModelSpec<SeedreamParams> = {
       maxCount: isOpenRouter ? 10 : isFal ? 6 : protocol === 'together' ? 4 : 1,
       supportsImage26Extras: false,
       controls: [
-        ...(isOpenRouter ? [makeCustomPixelSizeControl('2048x2048'), makeSeedControl()] : []),
+        ...(isOpenRouter
+          ? [
+              makeCustomPixelSizeControl(
+                '2048x2048',
+                undefined,
+                is45 ? COMMON_CUSTOM_SIZE_PRESETS_HIGH_MIN : COMMON_CUSTOM_SIZE_PRESETS_4K,
+              ),
+              makeSeedControl(),
+            ]
+          : []),
         ...(isReplicate
           ? [
               {
@@ -676,7 +696,11 @@ const seedream4xSpec: IsolatedModelSpec<SeedreamParams> = {
                     },
                   ]
                 : [makeDisableSafetyCheckerControl()]),
-              makeCustomPixelSizeControl('2048x2048', tr('自定义像素尺寸 (1024–4096)', 'Custom Pixel Size (1024–4096)')),
+              makeCustomPixelSizeControl(
+                '2048x2048',
+                tr('自定义像素尺寸 (1024–4096)', 'Custom Pixel Size (1024–4096)'),
+                is45 ? COMMON_CUSTOM_SIZE_PRESETS_HIGH_MIN : COMMON_CUSTOM_SIZE_PRESETS_4K,
+              ),
             ]
           : []),
         ...(isFal
@@ -691,7 +715,11 @@ const seedream4xSpec: IsolatedModelSpec<SeedreamParams> = {
                 step: 1,
                 placeholder: '1',
               },
-              makeCustomPixelSizeControl('2048x2048'),
+              makeCustomPixelSizeControl(
+                '2048x2048',
+                undefined,
+                is45 ? COMMON_CUSTOM_SIZE_PRESETS_HIGH_MIN : COMMON_CUSTOM_SIZE_PRESETS_4K,
+              ),
               makeDisableSafetyCheckerControl(),
               makeSeedControl(),
             ]
@@ -728,7 +756,11 @@ const seedream4xSpec: IsolatedModelSpec<SeedreamParams> = {
                 falseLabel: tr('关闭', 'Off'),
                 trueLabel: tr('开启 SSE 流式', 'Stream On'),
               },
-              makeCustomPixelSizeControl('2048x2048'),
+              makeCustomPixelSizeControl(
+                '2048x2048',
+                undefined,
+                is45 ? COMMON_CUSTOM_SIZE_PRESETS_HIGH_MIN : COMMON_CUSTOM_SIZE_PRESETS_4K,
+              ),
               makeResponseFormatControl(),
             ]
           : []),
