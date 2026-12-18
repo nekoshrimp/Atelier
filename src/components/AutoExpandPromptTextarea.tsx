@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ChangeEvent,
   type FocusEvent,
   type KeyboardEvent,
   type RefObject,
@@ -34,6 +35,7 @@ export function AutoExpandPromptTextarea({
   textareaRef,
   className = '',
   placeholder,
+  onChange,
   onFocus,
   onBlur,
   onKeyDown,
@@ -44,7 +46,6 @@ export function AutoExpandPromptTextarea({
   const mirrorRef = useRef<HTMLDivElement | null>(null)
   const [expanded, setExpanded] = useState(false)
   const [animateHeight, setAnimateHeight] = useState(false)
-  const prevExpandedRef = useRef(false)
   const outsidePointerPendingRef = useRef(false)
   const collapseTimerRef = useRef<number | null>(null)
 
@@ -97,9 +98,6 @@ export function AutoExpandPromptTextarea({
   }, [collapsedLines, maxExpandedHeight, value])
 
   useLayoutEffect(() => {
-    const toggled = prevExpandedRef.current !== expanded
-    prevExpandedRef.current = expanded
-    setAnimateHeight(toggled)
     measure()
     if (!expanded && localRef.current) {
       localRef.current.scrollTop = 0
@@ -135,6 +133,7 @@ export function AutoExpandPromptTextarea({
       if (el && document.activeElement === el) {
         el.blur()
       }
+      setAnimateHeight(true)
       setExpanded(false)
     }, 0)
   }, [])
@@ -179,12 +178,20 @@ export function AutoExpandPromptTextarea({
     }
   }, [expanded, scheduleCollapse])
 
+  const handleChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
+    // 打字或粘贴导致换行时关闭过渡，0ms 即时跟手不拖沓
+    setAnimateHeight(false)
+    onChange?.(e)
+  }
+
   const handleFocus = (e: FocusEvent<HTMLTextAreaElement>) => {
     if (collapseTimerRef.current !== null) {
       window.clearTimeout(collapseTimerRef.current)
       collapseTimerRef.current = null
     }
     outsidePointerPendingRef.current = false
+    // 与 setExpanded(true) 同批提交，保证第一下点开就能触发完整的 CSS height 过渡动画
+    setAnimateHeight(true)
     setExpanded(true)
     onFocus?.(e)
   }
@@ -195,6 +202,7 @@ export function AutoExpandPromptTextarea({
       onBlur?.(e)
       return
     }
+    setAnimateHeight(true)
     setExpanded(false)
     onBlur?.(e)
   }
@@ -203,6 +211,7 @@ export function AutoExpandPromptTextarea({
     if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
       e.preventDefault()
       outsidePointerPendingRef.current = false
+      setAnimateHeight(true)
       setExpanded(false)
       e.currentTarget.blur()
       return
@@ -234,6 +243,7 @@ export function AutoExpandPromptTextarea({
         ref={setMergedRef}
         value={value}
         placeholder={placeholder}
+        onChange={handleChange}
         onFocus={handleFocus}
         onBlur={handleBlur}
         onKeyDown={handleKeyDown}
